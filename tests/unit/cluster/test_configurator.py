@@ -341,3 +341,17 @@ async def test_a_match_on_the_consumer_address_takes_in_no_url_for_a_reference_w
 
     async with _reference() as url, Overrides(url.replace(host=None), "consumer") as overrides:
         assert _timeouts(overrides.configure([A, B])) == ["1000", "1000"]
+
+
+@pytest.mark.parametrize("side", ["consumer", "provider"])
+async def test_overrides_cannot_change_local_authentication(side, config_store):
+    config_store.put(
+        "web.configurators",
+        "scope: application\nkey: web\nconfigs:\n"
+        f"  - side: {side}\n"
+        "    parameters: {timeout: 500, auth: false, authenticator: basic}\n",
+    )
+    original = A.update_parameters({"auth": "true", "authenticator": "accesskey"})
+    async with _reference() as url, Overrides(url, side) as overrides:
+        [changed] = overrides.configure([original])
+    assert changed == original.update_parameters({"timeout": "500"})

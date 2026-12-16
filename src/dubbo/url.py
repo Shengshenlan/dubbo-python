@@ -34,8 +34,14 @@ __all__ = [
     "METADATA_CONSUMER_URL",
     "METADATA_REPORT_URL",
     "PROVIDER_URL",
+    "RPC_CREDENTIALS",
+    "SERVICE_PAYLOAD",
+    "SHARED_PORT",
     "SSL_CONTEXT",
+    "TLS_KEY_PASSWORD",
     "URL",
+    "KeyPassword",
+    "RpcCredentials",
     "service_key",
 ]
 
@@ -60,12 +66,38 @@ METADATA_REPORT_URL = "dubbo.metadata_report_url"
 # On the URL a consumer calls a provider with: the URL the provider published, before the settings of the reference
 # and the override rules changed it.
 PROVIDER_URL = "dubbo.provider_url"
+# The `dubbo.transport.listener.SharedPort` of the listener that ``tri`` and ``dubbo`` share with ``ext-protocol``.
+SHARED_PORT = "dubbo.shared_port"
 # The attribute that holds the ssl.SSLContext the application gives the server or client of a URL, if it gives one.
 SSL_CONTEXT = "dubbo.ssl_context"
+TLS_KEY_PASSWORD = "dubbo.tls_key_password"
+RPC_CREDENTIALS = "dubbo.rpc_credentials"
+# Local Dubbo limit checked once the request identifies its service and group.
+SERVICE_PAYLOAD = "dubbo.service_payload"
+
+
+@attrs.frozen
+class RpcCredentials:
+    """Local signing or verification material. No fields are rendered into a URL."""
+
+    interface: str
+    scheme: str
+    identity: str = attrs.field(repr=False)
+    secret: str = attrs.field(repr=False)
+
+
+@attrs.frozen
+class KeyPassword:
+    """A local key password carried as an attribute, never in a URL parameter."""
+
+    value: str = attrs.field(repr=False)
+
 
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*\Z")
 # The parameters whose values are credentials; ``str`` and ``repr`` hide them.
-_SECRET_PARAMETERS = frozenset({ACCESS_KEY_KEY, PASSWORD_KEY, SECRET_KEY_KEY, TOKEN_KEY})
+_SECRET_PARAMETERS = frozenset(
+    {ACCESS_KEY_KEY, PASSWORD_KEY, SECRET_KEY_KEY, TOKEN_KEY, ".accessKeyId", ".secretAccessKey", "authorization"}
+)
 
 
 def _decode(value: str | None) -> str | None:

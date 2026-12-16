@@ -48,6 +48,17 @@ def test_a_consumer_accepts_providers_of_its_service_only(query, accepted):
     assert (CONSUMER.prepare(url) is not None) is accepted
 
 
+@pytest.mark.parametrize(
+    ("parameters", "accepted"),
+    [({}, True), ({"protocol": "tri"}, False), ({"protocol": "dubbo"}, True), ({"protocol": "tri, dubbo"}, True)],
+)
+def test_a_consumer_selects_the_provider_protocol_by_scheme(parameters, accepted):
+    consumer = attrs.evolve(CONSUMER, parameters=parameters)
+    provider = URL.parse("dubbo://h:1/test.Greeter?group=a&version=1&protocol=tri")
+
+    assert (consumer.prepare(provider) is not None) is accepted
+
+
 def test_a_consumer_ignores_providers_of_protocols_not_installed():
     assert CONSUMER.prepare(URL.parse("rest://10.0.0.5:8080/test.Greeter?group=a&version=1")) is None
 
@@ -294,3 +305,17 @@ def test_a_call_names_the_group_and_version_of_the_provider_alone(offered, named
 
     assert url is not None
     assert {key: url.parameters[key] for key in ("group", "version") if key in url.parameters} == named
+
+
+@pytest.mark.parametrize(("version", "port"), [("1.1", 8081), ("2", 50051)])
+def test_only_local_http1_selection_rebinds_a_published_port(version, port):
+    provider = URL.parse(
+        "tri://example.org:50051/test.Greeter?group=a&version=1&tri.http1.port=8081&tri.content-types.h1=application/json&tri.http-version=1.1&tri.content-type=application/json&Greet.tri.content-type=application/json"
+    )
+    consumer = attrs.evolve(CONSUMER, parameters={"tri.http-version": version, "tri.content-type": "application/proto"})
+    url = consumer.prepare(provider)
+    assert url.port == port
+    assert url.host == "example.org"
+    assert url.attributes[PROVIDER_URL] == provider
+    assert url.parameters["tri.content-type"] == "application/proto"
+    assert "Greet.tri.content-type" not in url.parameters

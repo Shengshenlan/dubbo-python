@@ -23,6 +23,7 @@ It is an asyncio protocol: the I/O layer that AnyIO does not cover.
 import asyncio
 import itertools
 import logging
+import math
 import struct
 from collections.abc import Callable
 from typing import Any, Self, cast
@@ -35,15 +36,17 @@ from dubbo.constants import (
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_HEARTBEAT,
     DEFAULT_PAYLOAD,
+    DUBBO_MAGIC,
     HEARTBEAT_KEY,
     HEARTBEAT_TIMEOUT_KEY,
+    KEEP_ALIVE_KEY,
     PAYLOAD_KEY,
 )
 from dubbo.serialization import JavaSerialization
 from dubbo.transport.tls import TLS_KEYS
-from dubbo.url import SSL_CONTEXT, URL
+from dubbo.url import SSL_CONTEXT, TLS_KEY_PASSWORD, URL
 from dubbo.utils import close_then_abort
-from dubbo.utils.converters import milliseconds
+from dubbo.utils.converters import boolean, milliseconds
 from dubbo.utils.net import READ_BUFFER_SIZE, format_address, read_buffer
 
 __all__ = [
@@ -58,7 +61,6 @@ __all__ = [
 
 _logger = logging.getLogger(__name__)
 
-_MAGIC = 0xDABB
 # Magic, flags with the serialization id, status, request id and body length.
 _HEADER = struct.Struct(">HBBqI")
 FLAG_REQUEST = 0x80
@@ -102,6 +104,7 @@ class ConnectionSettings:
     idle_timeout: float
     max_body: int
     tls: tuple[Any, ...]
+    keep_alive: bool | None = None
 
     @classmethod
     def from_url(cls, url: URL) -> Self:
@@ -120,13 +123,18 @@ class ConnectionSettings:
         if idle_timeout < 2 * heartbeat:
             raise ValueError(f"{HEARTBEAT_TIMEOUT_KEY} must be at least two heartbeats")
 
-        tls = (*(url.parameters.get(key) for key in TLS_KEYS), url.attributes.get(SSL_CONTEXT))
+        tls = (
+            *(url.parameters.get(key) for key in TLS_KEYS),
+            url.attributes.get(SSL_CONTEXT),
+            url.attributes.get(TLS_KEY_PASSWORD),
+        )
         return cls(
             connect_timeout=connect_timeout,
             heartbeat=heartbeat,
             idle_timeout=idle_timeout,
             max_body=max_body,
             tls=tls,
+            keep_alive=url.get_parameter(KEEP_ALIVE_KEY, boolean, None),
         )
 
 
@@ -161,7 +169,9 @@ class DubboConnection(asyncio.BufferedProtocol):
     It handles the events itself: it answers heartbeat requests, each in
     the serialization it came in, and marks
     itself `readonly` while the provider says it takes no calls. It
-    closes once nothing has been read for ``idle_timeout`` seconds. With
+    closes once nothing has been read for ``idle_timeout`` seconds, or once
+    the header of a frame has not arrived whole ``header_timeout`` seconds
+    after its first byte. With
     ``heartbeat``, it sends a heartbeat after that many seconds without
     reading, or without writing. A frame that does not start with the Dubbo magic, or
     a request whose body is larger than ``max_body`` bytes, closes it; a
@@ -179,6 +189,9 @@ class DubboConnection(asyncio.BufferedProtocol):
         heartbeat: Seconds without reading, or without writing, before it
             sends a heartbeat; ``None`` sends none.
         idle_timeout: Seconds without reading before it closes.
+        header_timeout: Seconds the header of a frame may take to arrive,
+            from its first byte to its last; infinite by default. Its body
+            takes as long as it reads more within ``idle_timeout``.
         max_body: Bytes of the largest body it reads or writes.
         pause_reading: Whether it stops reading while it cannot write, so
             that a peer that reads no responses cannot make it buffer more.
@@ -198,6 +211,7 @@ class DubboConnection(asyncio.BufferedProtocol):
         events: EventBodies,
         heartbeat: float | None,
         idle_timeout: float,
+        header_timeout: float = math.inf,
         max_body: int,
         pause_reading: bool = False,
     ) -> None:
@@ -212,8 +226,11 @@ class DubboConnection(asyncio.BufferedProtocol):
         self._events = events
         self._heartbeat = heartbeat
         self._idle_timeout = idle_timeout
+        self._header_timeout = header_timeout
         self._pause_reading = pause_reading
         self._timer: asyncio.TimerHandle | None = None
+        # Pending while the header of a frame is partly received.
+        self._header_timer: asyncio.TimerHandle | None = None
         self._last_read = self._last_write = 0.0
         # Received bytes are view[start:end]; a partly received frame needs ``frame_size`` bytes from start. The view
         # is of the thread's read buffer while nothing is left unread, else of ``buffer``, the connection's own.
@@ -246,7 +263,7 @@ class DubboConnection(asyncio.BufferedProtocol):
 
         if serialization_id is None:
             serialization_id = self._serialization_id
-        header = _HEADER.pack(_MAGIC, flags | serialization_id, status, request_id, len(body))
+        header = _HEADER.pack(DUBBO_MAGIC, flags | serialization_id, status, request_id, len(body))
         self._transport.write(header + body)
         self._last_write = self._loop.time()
 
@@ -289,18 +306,25 @@ class DubboConnection(asyncio.BufferedProtocol):
     def get_buffer(self, sizehint: int) -> memoryview:
         # Without unread bytes, the connection reads into the thread's buffer and keeps none of its own.
         if self._buffer is None:
-            self._view = read_buffer()
+            self._view = read_buffer()[:READ_BUFFER_SIZE]
             self._start = self._end = 0
             return self._view
 
+        header_end = self._start + _HEADER.size
+        if not self._frame_size and self._end < header_end <= len(self._buffer):
+            # A header partly received is read to its end alone, so that it needs no room for a body yet.
+            return self._view[self._end : min(header_end, self._end + READ_BUFFER_SIZE)]
+
         if len(self._buffer) - self._end < READ_BUFFER_SIZE:
             self._make_room(self._buffer)
-        return self._view[self._end :]
+        return self._view[self._end : self._end + READ_BUFFER_SIZE]
 
     def buffer_updated(self, nbytes: int) -> None:
         self._end += nbytes
         self._last_read = self._loop.time()
         view, header_size = self._view, _HEADER.size
+        # Whether a frame ended in these bytes, so that one left partly received is another.
+        ended = False
         while True:
             if self._skipping:
                 dropped = min(self._skipping, self._end - self._start)
@@ -308,10 +332,11 @@ class DubboConnection(asyncio.BufferedProtocol):
                 self._skipping -= dropped
                 if self._skipping:
                     break
+                ended = True
             if self._end - self._start < header_size:
                 break
             magic, flags, status, request_id, length = _HEADER.unpack_from(view, self._start)
-            if magic != _MAGIC:
+            if magic != DUBBO_MAGIC:
                 _logger.debug("Received bytes from %s that are not Dubbo; the connection closes", self.peer)
                 self.close()
                 return
@@ -346,6 +371,7 @@ class DubboConnection(asyncio.BufferedProtocol):
 
             body = bytes(view[self._start + header_size : frame_end])
             self._start, self._frame_size = frame_end, 0
+            ended = True
             self._receive(flags, status, request_id, body)
 
         if self._start == self._end:
@@ -353,12 +379,23 @@ class DubboConnection(asyncio.BufferedProtocol):
             self._buffer, self._view = None, memoryview(b"")
         elif self._buffer is None:
             # A frame partly received into the thread's buffer moves to one of the connection's own before others
-            # read into it.
+            # read into it: one that holds its header alone until the header is whole, so that a peer that sends
+            # no more of it takes no room for a body.
             unread = self._end - self._start
-            buffer = bytearray(unread + READ_BUFFER_SIZE)
+            buffer = bytearray(header_size if unread < header_size else unread + READ_BUFFER_SIZE)
             buffer[:unread] = view[self._start : self._end]
             self._buffer, self._view = buffer, memoryview(buffer)
             self._start, self._end = 0, unread
+
+        # A header partly received has until its deadline, from its first byte, to arrive whole.
+        if not 0 < self._end - self._start < header_size:
+            if self._header_timer is not None:
+                self._header_timer.cancel()
+                self._header_timer = None
+        elif self._header_timeout != math.inf and (ended or self._header_timer is None):
+            if self._header_timer is not None:
+                self._header_timer.cancel()
+            self._header_timer = self._loop.call_later(self._header_timeout, self._header_late)
 
     def pause_writing(self) -> None:
         self._writable = anyio.Event()
@@ -373,6 +410,8 @@ class DubboConnection(asyncio.BufferedProtocol):
     def connection_lost(self, exc: Exception | None) -> None:
         if self._timer is not None:
             self._timer.cancel()
+        if self._header_timer is not None:
+            self._header_timer.cancel()
         self._writable.set()
         self._closed.set()
         self._on_closed(self)
@@ -435,19 +474,30 @@ class DubboConnection(asyncio.BufferedProtocol):
             current[:unread] = current[self._start : self._end]
         self._start, self._end = 0, unread
 
+    def _header_late(self) -> None:
+        _logger.info(
+            "A frame header from %s did not arrive within %s seconds of its first byte; the connection closes",
+            self.peer,
+            self._header_timeout,
+        )
+        # A peer that sends this slowly may never take what is still buffered, which close() waits for.
+        self.abort()
+
     def _schedule_tick(self) -> None:
         interval = self._idle_timeout if self._heartbeat is None else min(self._heartbeat, self._idle_timeout)
-        self._timer = self._loop.call_later(interval, self._tick)
+        due = self._loop.time() + interval
+        self._timer = self._loop.call_at(due, self._tick, due)
 
-    def _tick(self) -> None:
-        now = self._loop.time()
-        if now - self._last_read >= self._idle_timeout:
+    def _tick(self, due: float) -> None:
+        # The loop may run a timer up to its clock's resolution early; the tick happens at its due time.
+        now = max(self._loop.time(), due)
+        if now >= self._last_read + self._idle_timeout:
             _logger.info("Read nothing from %s for %s seconds; the connection closes", self.peer, self._idle_timeout)
             # A peer that reads nothing may never take what is still buffered, which close() waits for.
             self.abort()
             return
 
         heartbeat = self._heartbeat
-        if heartbeat is not None and (now - self._last_read >= heartbeat or now - self._last_write >= heartbeat):
+        if heartbeat is not None and (now >= self._last_read + heartbeat or now >= self._last_write + heartbeat):
             self.write_frame(FLAG_REQUEST | FLAG_TWO_WAY | _FLAG_EVENT, 0, next_request_id(), self._events.heartbeat)
         self._schedule_tick()

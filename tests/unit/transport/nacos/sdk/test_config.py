@@ -38,6 +38,7 @@ class _Configs:
     content: str | tuple[str, str]
     interference: str | None = None
     published: list[tuple[str, str, str, str]] = attrs.field(factory=list)
+    execute_config_listen_channel: asyncio.Queue[None] = attrs.field(factory=asyncio.Queue)
 
     @property
     def grpc_client_proxy(self):
@@ -110,6 +111,7 @@ async def test_sdk_watch_cancelled_while_adding_its_listener_leaves_none(monkeyp
     class Configs:
         def __init__(self):
             self.grpc_client_proxy = self
+            self.execute_config_listen_channel = asyncio.Queue()
             self.listeners = []
 
         async def start(self):
@@ -248,10 +250,9 @@ class _Store:
 
     def __init__(self):
         self.grpc_client_proxy = self
-        # The task of the SDK that listens for changes starts as the service is made, before the connection.
-        self.listen_task = asyncio.create_task(anyio.sleep_forever())
-        # What wakes that task to send the listeners to the server.
         self.execute_config_listen_channel = asyncio.Queue()
+        self.stopping = False
+        self.listen_task = asyncio.create_task(self._listen())
         self.shut_down = False
         self.content = ""
         self.listeners = []
@@ -259,6 +260,8 @@ class _Store:
         self.failure = None
         # Writes by others that land between a read and the write after it.
         self.conflicts = 0
+        # Reads that Nacos declines while others write, which the SDK answers from an empty local cache.
+        self.declined = 0
 
     async def start(self):
         await anyio.sleep(0)
@@ -268,13 +271,25 @@ class _Store:
         return True
 
     async def shutdown(self):
-        await anyio.sleep(0)
+        self.stopping = True
+        await self.listen_task
         self.shut_down = True
+
+    async def _listen(self):
+        while not self.stopping:
+            try:
+                await self.execute_config_listen_channel.get()
+            except asyncio.CancelledError:
+                return
+            await anyio.sleep(0)
 
     async def get_config(self, param):
         await anyio.sleep(0)
         if self.failure is not None:
             raise self.failure
+        if self.declined:
+            self.declined -= 1
+            return ("", "")
         return self.content
 
     async def publish_config(self, param):
@@ -351,6 +366,27 @@ async def test_sdk_that_is_closed_twice_disconnects_once(store):
     assert [service.shut_down for service in store] == [True]
 
 
+async def test_closing_during_a_config_listen_request_disconnects_the_rpc_client(monkeypatch):
+    sending, response = anyio.Event(), anyio.Event()
+
+    class Listening(_Store):
+        async def _listen(self):
+            await self.execute_config_listen_channel.get()
+            sending.set()
+            await response.wait()
+
+        async def shutdown(self):
+            response.set()
+            await super().shutdown()
+
+    service = Listening()
+    monkeypatch.setattr(sdk_config, "NacosConfigService", lambda settings: service)
+    async with SdkNacosConfigClient(URL.parse("nacos://n")) as client, client.watch("d", "g"):
+        await sending.wait()
+
+    assert service.shut_down
+
+
 async def test_sdk_that_is_not_connected_refuses_to_read_write_or_watch(store):
     client = SdkNacosConfigClient(URL.parse("nacos://n"))
 
@@ -373,10 +409,11 @@ async def test_sdk_does_not_write_content_that_an_update_leaves_as_it_was(store)
     assert service.published == []
 
 
-async def test_sdk_tries_a_conflicting_update_again_for_ten_seconds_then_fails(store):
+@pytest.mark.parametrize("conflict", ["conflicts", "declined"], ids=["write", "read"])
+async def test_sdk_tries_a_conflicting_update_again_for_ten_seconds_then_fails(store, conflict):
     async with SdkNacosConfigClient(URL.parse("nacos://n")) as client:
         [service] = store
-        service.conflicts = 1000
+        setattr(service, conflict, 1000)
         started = anyio.current_time()
 
         with pytest.raises(NacosError, match="cannot write d: it kept changing"):
@@ -434,6 +471,17 @@ async def test_sdk_writes_an_update_that_a_conflict_delayed_on_the_content_it_fo
         await client.update("d", "g", lambda content: f"{content}!")
 
     assert service.content == "a+++!"
+
+
+async def test_sdk_writes_an_update_whose_reads_nacos_declined_while_others_wrote_on_the_content_it_reads_next(store):
+    async with SdkNacosConfigClient(URL.parse("nacos://n")) as client:
+        [service] = store
+        service.content = "a"
+        service.declined = 2
+
+        await client.update("d", "g", lambda content: f"{content}!")
+
+    assert service.published == [("a!", hashlib.md5(b"a").hexdigest())]
 
 
 @pytest.mark.parametrize(

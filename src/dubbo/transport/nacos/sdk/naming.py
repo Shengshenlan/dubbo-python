@@ -27,9 +27,10 @@ from dubbo.utils import Latest, require_optional_dependency
 
 from ..base import NacosInstance, NacosNamingClient
 from ..exceptions import NacosError
+from ..storage import service_name
 from .connection import call, client_config, connect, release
 
-with require_optional_dependency("v2.nacos", extra="nacos"):
+with require_optional_dependency("v2.nacos", extra="nacos-sdk"):
     from v2.nacos import (
         BatchRegisterInstanceParam,
         DeregisterInstanceParam,
@@ -67,7 +68,7 @@ class SdkNacosNamingClient(NacosNamingClient):
 
     @asynccontextmanager
     async def keep_registered(self, service: str, group: str, instance: NacosInstance) -> AsyncGenerator[None]:
-        key = (_name(service), _name(group))
+        key = (service_name(service), service_name(group))
         keeper = object()
 
         await self._register(key, service, instance, keeper)
@@ -84,12 +85,12 @@ class SdkNacosNamingClient(NacosNamingClient):
         async def changed(instances: list[Instance] | None) -> None:
             latest.publish(_instances(instances))
 
-        service_name, group_name = _name(service), _name(group)
-        param = SubscribeServiceParam(service_name=service_name, group_name=group_name, subscribe_callback=changed)
+        stored, stored_group = service_name(service), service_name(group)
+        param = SubscribeServiceParam(service_name=stored, group_name=stored_group, subscribe_callback=changed)
         try:
             await call(naming.subscribe(param), f"watch {service}")
             # The SDK calls back only on a change, which a service already watched may not have.
-            listed = ListInstanceParam(service_name=service_name, group_name=group_name, healthy_only=None)
+            listed = ListInstanceParam(service_name=stored, group_name=stored_group, healthy_only=None)
             latest.publish(_instances(await call(naming.list_instances(listed), f"list {service}")))
             yield aiter(latest)
         finally:
@@ -123,6 +124,7 @@ class SdkNacosNamingClient(NacosNamingClient):
             ip=instance.host,
             port=instance.port,
             metadata=dict(instance.metadata),
+            ephemeral=instance.ephemeral,
             service_name=key[0],
             group_name=key[1],
         )
@@ -130,9 +132,11 @@ class SdkNacosNamingClient(NacosNamingClient):
 
         async with self._registering:
             before = self._registered.get(key, {})
+            if any(previous.ephemeral != instance.ephemeral for previous in before.values()):
+                raise NacosError("a Nacos service cannot mix persistent and ephemeral registrations")
             instances = {**before, (instance.host, instance.port): param}
             try:
-                if len(instances) == 1:
+                if not instance.ephemeral or len(instances) == 1:
                     registered = await call(naming.register_instance(param), action)
                 else:
                     registered = await call(naming.batch_register_instances(_batch(key, instances)), action)
@@ -178,12 +182,22 @@ class SdkNacosNamingClient(NacosNamingClient):
         action: str,
     ) -> None:
         """Make the server hold ``instances`` of the service ``key``, registered together, or none, ``instance`` deregistered."""
-        if not instances:
+        # Persistent instances are independent. The Nacos batch API accepts ephemeral instances only.
+        if not instance.ephemeral and (previous := instances.get((instance.host, instance.port))) is not None:
+            if not await call(naming.register_instance(previous), action):
+                raise NacosError(f"cannot {action}: the server refused it")
+            return
+        if not instances or not instance.ephemeral:
             param = DeregisterInstanceParam(
-                ip=instance.host, port=instance.port, service_name=key[0], group_name=key[1]
+                ip=instance.host,
+                port=instance.port,
+                service_name=key[0],
+                group_name=key[1],
+                ephemeral=instance.ephemeral,
             )
             await call(naming.deregister_instance(param), action)
-            self._registered.pop(key, None)
+            if not instances:
+                self._registered.pop(key, None)
             return
 
         if not await call(naming.batch_register_instances(_batch(key, instances)), action):
@@ -213,10 +227,6 @@ class _RedoOnConnection(ConnectionEventListener):
         pass
 
 
-def _name(name: str) -> str:
-    return name.replace("$", "___")
-
-
 def _batch(key: tuple[str, str], instances: dict[tuple[str, int], RegisterInstanceParam]) -> BatchRegisterInstanceParam:
     service_name, group_name = key
     return BatchRegisterInstanceParam(
@@ -229,6 +239,7 @@ def _instances(instances: Iterable[Instance] | None) -> list[NacosInstance]:
         NacosInstance(
             host=instance.ip,
             port=instance.port,
+            ephemeral=instance.ephemeral,
             metadata={str(key): str(value) for key, value in (instance.metadata or {}).items()},
         )
         for instance in instances or ()

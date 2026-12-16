@@ -78,6 +78,24 @@ class Filter(typing.Protocol):
         ...
 
 
-def create_filters(names: Sequence[str], url: URL) -> list[Filter]:
-    """Return the filters ``names`` names, in order, each created with ``url``."""
-    return [extensions.get(Filter, name)(url) for name in names]
+def create_filters(names: Sequence[str], url: URL, *, defaults: Sequence[Filter] = ()) -> list[Filter]:
+    """Return ``defaults`` and the filters ``names`` names, each created with ``url``, the first outermost.
+
+    ``defaults`` come where ``default`` stands among ``names``, first when
+    it is absent, and are left out by ``-default``. ``-name`` leaves out
+    the filter ``name``, wherever it is named, as in a list a service
+    inherits; a name counts once, where it first stands.
+
+    Raises:
+        ExtensionError: A filter is not installed.
+    """
+    excluded = {name[1:] for name in names if name.startswith("-")}
+    ordered = dict.fromkeys(names if "default" in names else ("default", *names))
+    filters = []
+    for name in ordered:
+        if name == "default":
+            if name not in excluded:
+                filters.extend(defaults)
+        elif not name.startswith("-") and name not in excluded:
+            filters.append(extensions.get(Filter, name)(url))
+    return filters

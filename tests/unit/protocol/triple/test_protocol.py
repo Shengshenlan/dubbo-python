@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import dataclasses
 import ssl
 import typing
 from importlib import metadata
@@ -26,10 +27,11 @@ import dubbo
 from dubbo.constants import DEFAULT_JAVA_SERIALIZATION
 from dubbo.extension import extensions
 from dubbo.protocol.triple import TripleProtocol
+from dubbo.rpc.definition import Method, Service
 from dubbo.rpc.invocation import Invocation
 from dubbo.serialization import Serialization
 from dubbo.serialization.protobuf import ProtobufSerialization
-from dubbo.url import SSL_CONTEXT
+from dubbo.url import SSL_CONTEXT, URL
 
 pytestmark = pytest.mark.anyio
 
@@ -37,6 +39,35 @@ pytestmark = pytest.mark.anyio
 @dubbo.service("test.Echo")
 class _Echo(typing.Protocol):
     async def say(self, request: StringValue) -> StringValue: ...
+
+
+@dataclasses.dataclass
+class _Note:
+    text: str
+
+
+@dubbo.service("test.Mixed")
+class _Mixed(typing.Protocol):
+    async def note(self, request: _Note) -> _Note: ...
+
+    async def say(self, request: StringValue) -> StringValue: ...
+
+
+async def test_a_reference_takes_a_method_that_only_the_content_type_it_names_can_carry(clients, client_url):
+    url = client_url.update_parameters({"note.tri.content-type": "application/json"})
+
+    async with TripleProtocol() as protocol:
+        invoker = await protocol.refer(url, dubbo.get_definition(_Mixed))
+
+        assert "serialization" not in invoker.url.parameters
+
+
+async def test_a_reference_still_refuses_a_method_its_default_serialization_cannot_carry(clients, client_url):
+    url = client_url.update_parameters({"say.tri.content-type": "application/json"})
+
+    async with TripleProtocol() as protocol:
+        with pytest.raises(TypeError, match="_Note"):
+            await protocol.refer(url, dubbo.get_definition(_Mixed))
 
 
 async def test_a_reference_passes_transport_parameters_to_its_client(clients, client_url):
@@ -128,3 +159,14 @@ async def test_a_generic_call_without_its_plugin_tells_why_it_cannot_load(client
 
     assert result.error is not None
     assert "No module named 'dubbo_absent'" in str(result.error)
+
+
+@pytest.mark.parametrize("serialization", ["hessian2", "json"])
+async def test_a_reference_rejects_overloads_without_distinct_wire_signatures(serialization):
+    service = Service(
+        interface="Users",
+        methods=[Method(name="find", request=kind, response=str) for kind in (list[str], list[int])],
+    )
+    async with TripleProtocol() as protocol:
+        with pytest.raises(TypeError, match=r"find.*(java.util.List|Java)"):
+            await protocol.refer(URL.parse(f"tri://127.0.0.1:1/Users?serialization={serialization}"), service)
