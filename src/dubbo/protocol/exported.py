@@ -25,13 +25,17 @@ import anyio
 import attrs
 
 from dubbo.config.exceptions import ConfigError
+from dubbo.constants import EXT_PROTOCOL_KEY, IS_EXTRA_KEY
 from dubbo.extension import ApplicationScope, ExtensionError
 from dubbo.filter import chain_filters, create_service_filters
 from dubbo.protocol import Exporter, get_protocol
+from dubbo.protocol.local import LocalService
 from dubbo.rpc.definition import Service
 from dubbo.rpc.invocation import Invocation, Invoker, Result
 from dubbo.rpc.server import ServiceInvoker
-from dubbo.url import URL
+from dubbo.transport.listener import SharedPort
+from dubbo.url import SHARED_PORT, URL
+from dubbo.utils.async_ import map_limited
 
 __all__ = ["ExportedService", "export_services"]
 
@@ -67,10 +71,16 @@ async def export_services(
     services: Mapping[str, Service],
     registries: Mapping[str, Sequence[URL]],
     scope: ApplicationScope,
+    *,
+    local: Mapping[str, URL] | None = None,
+    concurrency: int = 1,
 ) -> AsyncGenerator[list[ExportedService]]:
     """Serve each of ``services`` with its ``urls`` until the context exits, to be registered with its ``registries``.
 
-    The three are keyed by the names the services are exported with.
+    The three are keyed by the names the services are exported with, as is
+    ``local``: the URL each service that has one serves the calls of its
+    own application with, as a `dubbo.protocol.local.LocalService`.
+    Every exporter and local service closes on exit.
 
     Each serves its calls through the filters its settings add and
     ``service.filter`` names, which follow the override rules that
@@ -80,31 +90,48 @@ async def export_services(
         dubbo.config.ConfigError: A service cannot be exported as its URL
             configures it.
     """
-    exporters: list[Exporter] = []
-    try:
-        exported = []
-        for name, service in services.items():
-            for url in urls[name]:
-                protocol = await get_protocol(url.protocol, scope)
-                # ty reads the attrs field `url` as leaving the property of `Invoker` abstract.
-                try:
-                    invoker = _Reconfigurable(ServiceInvoker(url=url, service=service), url)  # ty: ignore[abstract-class-instantiation]
-                    exporter = await protocol.export(url, service, invoker)
-                except (TypeError, ValueError) as error:
-                    raise ConfigError(f"service {name!r} cannot be exported over {url.protocol}: {error}") from error
-                exporters.append(exporter)
-                exported.append(
-                    ExportedService(
-                        name=name,
-                        interface=service.interface,
-                        definition=service,
-                        url=exporter.url,
-                        reconfigure=invoker.reconfigure,
-                        registries=registries[name],
-                    )
-                )
+    exporters: list[Exporter | LocalService] = []
+    local = local or {}
+    ports: dict[tuple[str | None, int | None], SharedPort] = {}
 
-        yield exported
+    async def start(name: str) -> list[ExportedService]:
+        service = services[name]
+        batch = []
+        for url in urls[name]:
+            if EXT_PROTOCOL_KEY in url.parameters or IS_EXTRA_KEY in url.parameters:
+                # The two protocols of one address find each other through what they share.
+                port = ports.setdefault((url.host, url.port), SharedPort())
+                url = url.replace(attributes={**url.attributes, SHARED_PORT: port})
+            # ty reads the attrs field `url` as leaving the property of `Invoker` abstract.
+            try:
+                invoker = _Reconfigurable(ServiceInvoker(url=url, service=service), url)  # ty: ignore[abstract-class-instantiation]
+                protocol = await get_protocol(url.protocol, scope)
+                exporter = await protocol.export(url, service, invoker)
+            except (TypeError, ValueError) as error:
+                raise ConfigError(f"service {name!r} cannot be exported over {url.protocol}: {error}") from error
+            exporters.append(exporter)
+            batch.append(
+                ExportedService(
+                    name=name,
+                    interface=service.interface,
+                    definition=service,
+                    url=exporter.url,
+                    reconfigure=invoker.reconfigure,
+                    registries=registries[name],
+                )
+            )
+        if name in local:
+            url = local[name]
+            try:
+                invoker = _Reconfigurable(ServiceInvoker(url=url, service=service), url)  # ty: ignore[abstract-class-instantiation]
+                exporters.append(LocalService(invoker, service))
+            except (TypeError, ValueError) as error:
+                raise ConfigError(f"service {name!r} cannot be served locally: {error}") from error
+        return batch
+
+    try:
+        batches = await map_limited(services, start, concurrency)
+        yield [endpoint for batch in batches for endpoint in batch]
     finally:
         # The exporters close together, so that their running calls share one grace period.
         async with anyio.create_task_group() as task_group:

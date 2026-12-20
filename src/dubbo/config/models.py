@@ -25,42 +25,80 @@ import attrs
 from attrs import converters, validators
 
 from dubbo.constants import (
+    ACCEPTS_KEY,
     ACCESSLOG_KEY,
     ACTIVES_KEY,
     APPLICATION_KEY,
+    APPLICATION_VERSION_KEY,
     ARCHITECTURE_KEY,
     ATTEMPT_FILTER_KEY,
+    AUTH_KEY,
+    AUTHENTICATOR_KEY,
     BACKUP_KEY,
     CA_CERT_FILE_KEY,
     CHECK_KEY,
+    CLIENT_KEY,
     CLUSTER_KEY,
+    CONNECT_TIMEOUT_KEY,
+    CONNECTIONS_KEY,
+    CYCLE_REPORT_INTERVAL_KEY,
+    CYCLE_REPORT_KEY,
     DEFAULT_CONFIG_CENTER_TIMEOUT,
     DEFAULT_PROTOCOL,
     DEPRECATED_KEY,
+    DOCUMENT_KEY,
+    DYNAMIC_KEY,
+    ENABLE_EMPTY_PROTECTION_KEY,
     ENVIRONMENT_KEY,
     EXECUTES_KEY,
+    EXT_PROTOCOL_KEY,
+    EXTRA_KEYS_KEY,
+    FILE_KEY,
+    FORKS_KEY,
     GROUP_KEY,
     HEARTBEAT_KEY,
     HEARTBEAT_TIMEOUT_KEY,
+    KEEP_ALIVE_KEY,
+    LAYER_KEY,
+    LAZY_KEY,
     LOADBALANCE_KEY,
     MAX_CONCURRENT_CALLS_KEY,
+    MERGER_KEY,
+    MESH_ENABLE_KEY,
     NAMESPACE_KEY,
     ORGANIZATION_KEY,
     OWNER_KEY,
     PAYLOAD_KEY,
+    PREFER_SERIALIZATION_KEY,
     PREFERRED_KEY,
+    PREFERRED_PROTOCOL_KEY,
+    PROTOCOL_KEY,
     PROVIDED_BY_KEY,
+    QUEUES_KEY,
+    RECONNECT_INTERVAL_KEY,
+    RECONNECT_KEY,
     REFERENCE_FILTER_KEY,
     REGISTER_KEY,
     REGISTER_MODE_KEY,
+    REPORT_DEFINITION_KEY,
+    REPORT_METADATA_KEY,
     RETRIES_KEY,
+    RETRY_PERIOD_KEY,
+    RETRY_TIMES_KEY,
+    RETURN_KEY,
     ROUTER_KEY,
+    SENT_KEY,
     SERIALIZATION_KEY,
     SERVICE_FILTER_KEY,
+    SESSION_KEY,
+    SHARE_CONNECTIONS_KEY,
     SHUTWAIT_KEY,
+    SIMPLIFIED_KEY,
     STICKY_KEY,
     SUBSCRIBE_KEY,
+    SYNC_REPORT_KEY,
     TAG_KEY,
+    THREADS_KEY,
     TIMEOUT_KEY,
     TLS_CERT_FILE_KEY,
     TLS_KEY_FILE_KEY,
@@ -68,7 +106,9 @@ from dubbo.constants import (
     TOKEN_KEY,
     TPS_INTERVAL_KEY,
     TPS_KEY,
+    TRACING_KEY,
     TRIPLE_KEY,
+    UNLOAD_CLUSTER_RELATED_KEY,
     VERSION_KEY,
     WARMUP_KEY,
     WEIGHT_KEY,
@@ -76,15 +116,18 @@ from dubbo.constants import (
     MetadataType,
     RegistryMode,
 )
+from dubbo.protocol.media import media_type, media_types
 from dubbo.url import URL
-from dubbo.utils.converters import milliseconds, to_milliseconds
+from dubbo.utils.converters import boolean, comma_separated, milliseconds, to_milliseconds
 
 from .fields import (
     check_address_keys,
     check_url_keys,
     env_variable,
     names,
+    non_empty,
     non_negative,
+    port_number,
     positive,
     string_map,
     to_url_parameters,
@@ -143,11 +186,27 @@ def _address_url(address: str) -> URL:
     return url.update_parameters({BACKUP_KEY: ",".join(backups)})
 
 
-def _address(_: object, attribute: "attrs.Attribute[str]", value: str) -> None:
+def _center_address(config: "RegistryConfig | MetadataReportConfig | ConfigCenterConfig") -> URL:
+    """Resolve the address without putting credentials in query parameters or errors."""
+    address = config.address
+    if config.protocol and "://" not in address:
+        address = f"{config.protocol}://{address}"
     try:
-        _address_url(value)
+        url = _address_url(address)
     except ValueError as error:
-        raise ValueError(f"{attribute.name} {error}") from None
+        raise ValueError(f"address {error}") from None
+
+    for key in ("protocol", "port", "username", "password"):
+        supplied = getattr(config, key)
+        if supplied is None:
+            continue
+        current = getattr(url, key)
+        if current is not None and supplied != current:
+            raise ValueError(f"address and {key} disagree")
+        url = url.replace(**{key: supplied})
+    if url.password is not None and not url.username:
+        raise ValueError("address needs a username with a password")
+    return url
 
 
 def _url(_: object, attribute: "attrs.Attribute[str]", value: str) -> None:
@@ -157,6 +216,15 @@ def _url(_: object, attribute: "attrs.Attribute[str]", value: str) -> None:
         raise ValueError(f"{attribute.name} {error}") from None
     if url.host is None:
         raise ValueError(f"{attribute.name} needs a host, as in tri://127.0.0.1:50051")
+
+
+def _service_path(_: object, attribute: "attrs.Attribute[str | None]", value: str | None) -> None:
+    if value is None:
+        return
+    if any(part in ("", ".", "..") for part in value.strip("/").split("/")) or any(
+        c.isspace() or c in "?#\\%" for c in value
+    ):
+        raise ValueError(f"{attribute.name} needs a service path without empty or relative segments or a query")
 
 
 def _token(_: object, attribute: "attrs.Attribute[bool | str | None]", value: bool | str | None) -> None:
@@ -192,6 +260,8 @@ _TPS_INTERVAL = url_parameter(TPS_INTERVAL_KEY, to_milliseconds)
 _DEPRECATED = url_parameter(DEPRECATED_KEY)
 _ACTIVES = url_parameter(ACTIVES_KEY)
 _SERIALIZATION = url_parameter(SERIALIZATION_KEY)
+_PROTOCOL = url_parameter(PROTOCOL_KEY)
+_PROVIDED_BY = url_parameter(PROVIDED_BY_KEY, ",".join)
 
 
 # Classes run from leaves to the root: field annotations are evaluated when each
@@ -210,7 +280,10 @@ class ApplicationConfig:
         name: Application name, shown to registries and governance tools;
             required once a registry is defined, since registries group
             instances by it.
-        version: Application version, if any.
+        export_concurrency: Number of services that can start concurrently, one by default.
+        refer_concurrency: Number of references that can open concurrently, one by default.
+        version: Application release, published as ``application.version``
+            independently of the version of each service.
         owner: People responsible for the application, separated by commas.
         organization: Organization that owns the application.
         architecture: Architecture of the application, as its owners
@@ -219,6 +292,24 @@ class ApplicationConfig:
             ``develop``, ``test`` or ``product``.
         metadata_type: Where consumers read the metadata of this
             application's instances; ``None`` means ``local``.
+        metadata_service_protocol: Protocol of the local MetadataService.
+            Defaults to tri when in use, otherwise dubbo.
+        metadata_service_port: Port of the local MetadataService. Defaults
+            to the port of the selected protocol.
+        only_use_metadata_v2: Serve only MetadataServiceV2 over tri.
+        register_mode: Default registration and discovery mode of every
+            registry that does not specify its own.
+        register_consumer: Register an instance even when this application
+            only consumes services. Its local MetadataService supplies the
+            instance address. No provider mappings are created.
+        mapping_retry_interval: Seconds between retries of failed
+            interface mappings at an optional metadata center.
+        enable_empty_protection: Briefly keep the previous providers
+            on an empty registry notification, off by default.
+        enable_file_cache: Enable on-disk discovery snapshots. By default
+            only centers naming a cache file use one. False disables all.
+        parameters: Additional URL parameters shared by the application's
+            services and references, below their own settings.
         advertised_host: Address that registries and the rules of others
             see for this application, when the address it listens on
             cannot be reached, as behind NAT or in a container; ``None``
@@ -228,23 +319,43 @@ class ApplicationConfig:
             for each protocol whose ``advertised_port`` is not set; ``None``
             registers that one. The ``DUBBO_PORT_TO_REGISTRY`` environment
             variable sets it.
+        tracing: Whether to trace served calls and outgoing attempts with
+            OpenTelemetry; ``None`` means ``False``. Needs
+            ``apache-dubbo[otel]``.
     """
 
-    name: str | None = attrs.field(
-        default=None, validator=validators.optional(validators.min_len(1)), metadata=url_parameter(APPLICATION_KEY)
-    )
-    version: str | None = None
+    name: str | None = attrs.field(default=None, validator=non_empty, metadata=url_parameter(APPLICATION_KEY))
+    export_concurrency: int | None = attrs.field(default=None, validator=positive)
+    refer_concurrency: int | None = attrs.field(default=None, validator=positive)
+    version: str | None = attrs.field(default=None, metadata=url_parameter(APPLICATION_VERSION_KEY))
     owner: str | None = attrs.field(default=None, metadata=url_parameter(OWNER_KEY))
     organization: str | None = attrs.field(default=None, metadata=url_parameter(ORGANIZATION_KEY))
     architecture: str | None = attrs.field(default=None, metadata=url_parameter(ARCHITECTURE_KEY))
     environment: str | None = attrs.field(default=None, metadata=url_parameter(ENVIRONMENT_KEY))
     metadata_type: MetadataType | None = None
+    metadata_service_protocol: str | None = attrs.field(
+        default=None, validator=validators.optional(validators.in_(("tri", "dubbo")))
+    )
+    metadata_service_port: int | None = attrs.field(default=None, validator=port_number)
+    only_use_metadata_v2: bool | None = None
+    register_mode: RegistryMode | None = None
+    register_consumer: bool | None = None
+    mapping_retry_interval: float | None = attrs.field(default=None, validator=positive)
+    enable_empty_protection: bool | None = None
+    enable_file_cache: bool | None = None
+    parameters: dict[str, str] = attrs.field(factory=dict, validator=string_map, metadata=url_nested())
     advertised_host: str | None = attrs.field(default=None, metadata=env_variable("DUBBO_IP_TO_REGISTRY"))
     advertised_port: int | None = attrs.field(
         default=None,
-        validator=validators.optional([validators.ge(1), validators.le(65535)]),
+        validator=port_number,
         metadata=env_variable("DUBBO_PORT_TO_REGISTRY"),
     )
+    tracing: bool | None = attrs.field(default=None, metadata=url_parameter(TRACING_KEY))
+
+    def __attrs_post_init__(self) -> None:
+        check_url_keys(self, self.parameters)
+        if self.only_use_metadata_v2 and self.metadata_service_protocol == "dubbo":
+            raise ValueError("only_use_metadata_v2 requires the tri protocol")
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -252,6 +363,11 @@ class RegistryConfig:
     """Connect to one registry.
 
     Attributes:
+        protocol: Scheme when the address supplies only hosts and ports.
+        port: Port of the first host if absent from the address.
+        username: User for the connection.
+        password: Password for the connection, omitted from representations.
+        client: Name of the transport client implementation to use.
         address: Registry URL; its scheme selects the registry implementation,
             as in ``zookeeper://127.0.0.1:2181``. A cluster lists further hosts
             after commas, as in ``zookeeper://zk1:2181,zk2:2181``. Query
@@ -261,14 +377,34 @@ class RegistryConfig:
             by default.
         namespace: Nacos namespace ID that the data of the registry is in;
             ``None`` means ``public``. ZooKeeper ignores it.
-        mode: How services register and providers are discovered;
-            ``None`` means ``all``.
+        mode: How services register and providers are discovered. Defaults
+            to ``application.register_mode``, else ``all``.
+        check: Require this registry at startup. False lets registrations
+            and subscriptions recover in the background. The reference
+            check for available providers still applies.
+        timeout: Seconds to connect to or access the registry.
+        session: Seconds a ZooKeeper session can survive a lost connection.
+        accepts: Protocols of services to register here. A list of only
+            exclusions, such as ``("-dubbo",)``, accepts all others.
+        dynamic: Use session-bound interface registrations by default.
+            False makes them survive a lost session until explicitly removed.
+        enable_empty_protection: Override the application default on empty
+            notifications. Explicit removals and initial empty lists stand.
+            The last nonempty notification is held for 30 seconds at most;
+            another empty list does not extend it.
+        file: Local SQLite file for this registry's discovery snapshots.
+            Only used for recovery on failure of an optional center.
+        simplified: Whether to register only the service and consumer
+            parameters needed for discovery and calls.
+        extra_keys: Additional service URL parameters to publish here.
         register: Whether the application registers its services and
             references with the registry; ``None`` means it does.
         subscribe: Whether references discover providers through the
             registry; ``None`` means they do.
         preferred: Whether a reference of several registries calls the
             providers of this one while it has any.
+        cluster: Policy across sources on a multi-source reference. The
+            last selected registry sets it, defaulting to ``zone-aware``.
         zone: Zone of the registry, which calls whose ``registry.zone``
             attachment names it go to first.
         weight: Share of the calls of a reference of several registries
@@ -280,6 +416,9 @@ class RegistryConfig:
         use_as_config_center: Whether the registry also serves as the
             configuration center when none is set; ``None`` lets the first
             registry whose kind can serve as one do so.
+        use_as_metadata_center: Whether this registry may store mappings
+            and remote metadata if no separate report is configured.
+            Set to false to use a registry explicitly marked true instead.
 
     Raises:
         ValueError: The address has no scheme or host, or an empty host; or
@@ -287,21 +426,51 @@ class RegistryConfig:
             a field that is set, set one key to different values.
     """
 
-    address: str = attrs.field(validator=_address)
+    address: str = attrs.field(repr=False)
+    protocol: str | None = attrs.field(default=None, validator=non_empty)
+    port: int | None = attrs.field(default=None, validator=port_number)
+    username: str | None = None
+    password: str | None = attrs.field(default=None, repr=False)
+    client: str | None = attrs.field(default=None, metadata=url_parameter(CLIENT_KEY))
     group: str | None = attrs.field(default=None, metadata=url_parameter(GROUP_KEY))
     namespace: str | None = attrs.field(default=None, metadata=url_parameter(NAMESPACE_KEY))
     mode: RegistryMode | None = attrs.field(default=None, metadata=url_parameter(REGISTER_MODE_KEY))
+    enable_empty_protection: bool | None = attrs.field(
+        default=None, metadata=url_parameter(ENABLE_EMPTY_PROTECTION_KEY)
+    )
+    file: str | None = attrs.field(
+        default=None, converter=converters.optional(os.fspath), metadata=url_parameter(FILE_KEY)
+    )
+    dynamic: bool | None = attrs.field(default=None, metadata=url_parameter(DYNAMIC_KEY))
+    check: bool | None = attrs.field(default=None, metadata=_CHECK)
+    timeout: float | None = attrs.field(default=None, validator=positive, metadata=_TIMEOUT)
+    session: float | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(SESSION_KEY, to_milliseconds)
+    )
+    accepts: tuple[str, ...] | None = attrs.field(
+        default=None, validator=names, metadata=url_parameter(ACCEPTS_KEY, ",".join)
+    )
+    simplified: bool | None = attrs.field(default=None, metadata=url_parameter(SIMPLIFIED_KEY))
+    extra_keys: tuple[str, ...] | None = attrs.field(
+        default=None, validator=names, metadata=url_parameter(EXTRA_KEYS_KEY, ",".join)
+    )
     register: bool | None = attrs.field(default=None, metadata=url_parameter(REGISTER_KEY))
     subscribe: bool | None = attrs.field(default=None, metadata=url_parameter(SUBSCRIBE_KEY))
     preferred: bool | None = attrs.field(default=None, metadata=url_parameter(PREFERRED_KEY))
+    cluster: str | None = attrs.field(default=None, metadata=_CLUSTER)
     zone: str | None = attrs.field(default=None, metadata=url_parameter(ZONE_KEY))
     weight: int | None = attrs.field(default=None, validator=non_negative, metadata=url_parameter(WEIGHT_KEY))
     parameters: dict[str, str] = attrs.field(factory=dict, validator=string_map, metadata=url_nested())
     use_as_config_center: bool | None = None
+    use_as_metadata_center: bool | None = None
 
     def __attrs_post_init__(self) -> None:
+        if self.accepts is not None and (
+            not self.accepts or any(not item.removeprefix("-").strip() or "," in item for item in self.accepts)
+        ):
+            raise ValueError("accepts needs at least one protocol name, one per entry")
         # Each key appears once in the URL that to_url builds.
-        check_address_keys(self, self.parameters, _address_url(self.address).parameters)
+        check_address_keys(self, self.parameters, _center_address(self).parameters)
 
     def to_url(self) -> URL:
         """Return the URL of the registry, which creates its implementations and says how to use it.
@@ -309,7 +478,7 @@ class RegistryConfig:
         The address keeps its query parameters, and the fields that are set
         and ``parameters`` are added.
         """
-        url = _address_url(self.address)
+        url = _center_address(self)
         return url.replace(parameters={**to_url_parameters(self), **url.parameters})
 
 
@@ -360,6 +529,25 @@ class ProtocolConfig:
         advertised_port: Port registered in place of the one it listens on,
             as behind NAT or a port mapping; ``None`` leaves it to
             ``application.advertised_port``.
+        register: Whether to register services on this protocol by default.
+        ssl_enabled: Enable TLS or opt this listener out of the
+            application TLS settings. Defaults to the application.
+        ext_protocol: Serve a Java interface over both tri and dubbo on
+            this port. Name the second protocol, for example ``"dubbo"``
+            on a tri server.
+        preferred_protocol: Protocol to use for discovery on a shared
+            port when the reference has no explicit protocol.
+        accepts: Maximum TCP connections per listener, zero for no limit.
+        context_path: Path prefix of the services on this protocol,
+            overriding the provider's prefix.
+        prefer_serialization: Java object formats in preference order.
+            The endpoint advertises the format it can actually serve.
+        serialization: Default message format for services on this protocol.
+        threads: Concurrent handler slots. Handlers run as asynchronous
+            tasks on the event loop. Unset leaves concurrency unlimited.
+        queues: Waiting calls beyond the slots, zero by default. Set
+            to -1 for an unbounded queue.
+        accesslog: Whether to log calls served by this protocol by default.
         dubbo: Settings of a ``dubbo`` server.
         triple: Settings of a ``tri`` server.
         parameters: Further URL parameters, below those the settings here
@@ -371,14 +559,36 @@ class ProtocolConfig:
         ValueError: A parameter is one that a field sets.
     """
 
-    name: str | None = attrs.field(default=None, validator=validators.optional(validators.min_len(1)))
+    name: str | None = attrs.field(default=None, validator=non_empty)
     host: str | None = None
     port: int | None = attrs.field(
         default=None, validator=validators.optional([validators.ge(0), validators.le(65535)])
     )
-    advertised_port: int | None = attrs.field(
-        default=None, validator=validators.optional([validators.ge(1), validators.le(65535)])
+    advertised_port: int | None = attrs.field(default=None, validator=port_number)
+    register: bool | None = attrs.field(default=None, metadata=url_parameter(REGISTER_KEY))
+    ssl_enabled: bool | None = None
+    ext_protocol: str | None = attrs.field(
+        default=None,
+        validator=validators.optional(validators.in_(("tri", "dubbo"))),
+        metadata=url_parameter(EXT_PROTOCOL_KEY),
     )
+    preferred_protocol: str | None = attrs.field(
+        default=None,
+        validator=validators.optional(validators.in_(("tri", "dubbo"))),
+        metadata=url_parameter(PREFERRED_PROTOCOL_KEY),
+    )
+    keep_alive: bool | None = attrs.field(default=None, metadata=url_parameter(KEEP_ALIVE_KEY))
+    accepts: int | None = attrs.field(default=None, validator=non_negative, metadata=url_parameter(ACCEPTS_KEY))
+    context_path: str | None = attrs.field(default=None, validator=_service_path)
+    prefer_serialization: tuple[str, ...] | None = attrs.field(
+        default=None, validator=names, metadata=url_parameter(PREFER_SERIALIZATION_KEY, ",".join)
+    )
+    serialization: str | None = attrs.field(default=None, metadata=_SERIALIZATION)
+    threads: int | None = attrs.field(default=None, validator=positive, metadata=url_parameter(THREADS_KEY))
+    queues: int | None = attrs.field(
+        default=None, validator=validators.optional(validators.ge(-1)), metadata=url_parameter(QUEUES_KEY)
+    )
+    accesslog: bool | None = attrs.field(default=None, metadata=_ACCESSLOG)
     dubbo: DubboProtocolConfig = attrs.field(factory=DubboProtocolConfig, metadata=url_nested())
     triple: TripleConfig = attrs.field(factory=TripleConfig, metadata=url_nested(TRIPLE_KEY))
     parameters: dict[str, str] = attrs.field(factory=dict, validator=string_map, metadata=url_nested())
@@ -395,6 +605,11 @@ class MetadataReportConfig:
     ``application.metadata_type`` is ``remote``.
 
     Attributes:
+        protocol: Scheme when the address supplies only hosts and ports.
+        port: Port of the first host if absent from the address.
+        username: User for the connection.
+        password: Password for the connection, omitted from representations.
+        client: Name of the transport client implementation to use.
         address: Metadata report URL; its scheme selects the implementation,
             as in ``zookeeper://127.0.0.1:2181``. A cluster lists further
             hosts after commas. Query parameters reach the implementation.
@@ -402,6 +617,24 @@ class MetadataReportConfig:
             ``None`` leaves it to the implementation.
         namespace: Nacos namespace ID that the data is in; ``None`` means
             ``public``. ZooKeeper ignores it.
+        file: Local SQLite file for snapshots of remote metadata, keyed
+            by the application and exact revision.
+        check: Require this metadata center at startup. False lets an
+            unavailable report recover in the background.
+        retry_times: Extra attempts to connect or write before failing
+            each publication. Defaults to zero.
+        retry_period: Seconds between these attempts, one by default.
+        report_definition: Publish the provider's method signatures for
+            Dubbo administration tools. Disabled by default.
+        report_metadata: Also publish a copy of local metadata. Remote
+            metadata is always published before registering the instance.
+        sync_report: Wait for the additional copy before registration.
+            By default the additional copy is published in the background.
+        cycle_report: Periodically restore missing mappings and reported
+            metadata of active instances. Off by default.
+        cycle_report_interval: Seconds between reports, one day by default.
+        timeout: Seconds per attempt to publish metadata. Also passed to
+            the storage client. Each retry gets a fresh timeout.
         parameters: Options for the implementation, such as ``timeout``,
             added to the URL query. They merge key by key across
             configuration layers, which a query string cannot.
@@ -412,14 +645,35 @@ class MetadataReportConfig:
             a field that is set, set one key to different values.
     """
 
-    address: str = attrs.field(validator=_address)
+    address: str = attrs.field(repr=False)
+    protocol: str | None = attrs.field(default=None, validator=non_empty)
+    port: int | None = attrs.field(default=None, validator=port_number)
+    username: str | None = None
+    password: str | None = attrs.field(default=None, repr=False)
+    client: str | None = attrs.field(default=None, metadata=url_parameter(CLIENT_KEY))
+    report_definition: bool | None = attrs.field(default=None, metadata=url_parameter(REPORT_DEFINITION_KEY))
+    report_metadata: bool | None = attrs.field(default=None, metadata=url_parameter(REPORT_METADATA_KEY))
+    sync_report: bool | None = attrs.field(default=None, metadata=url_parameter(SYNC_REPORT_KEY))
+    cycle_report: bool | None = attrs.field(default=None, metadata=url_parameter(CYCLE_REPORT_KEY))
+    cycle_report_interval: float | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(CYCLE_REPORT_INTERVAL_KEY, to_milliseconds)
+    )
+    file: str | None = attrs.field(
+        default=None, converter=converters.optional(os.fspath), metadata=url_parameter(FILE_KEY)
+    )
+    check: bool | None = attrs.field(default=None, metadata=_CHECK)
+    retry_times: int | None = attrs.field(default=None, validator=non_negative, metadata=url_parameter(RETRY_TIMES_KEY))
+    retry_period: float | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(RETRY_PERIOD_KEY, to_milliseconds)
+    )
+    timeout: float | None = attrs.field(default=None, validator=positive, metadata=_TIMEOUT)
     group: str | None = attrs.field(default=None, metadata=url_parameter(GROUP_KEY))
     namespace: str | None = attrs.field(default=None, metadata=url_parameter(NAMESPACE_KEY))
     parameters: dict[str, str] = attrs.field(factory=dict, validator=string_map, metadata=url_nested())
 
     def __attrs_post_init__(self) -> None:
         # Each key appears once in the URL that to_url builds.
-        check_address_keys(self, self.parameters, _address_url(self.address).parameters)
+        check_address_keys(self, self.parameters, _center_address(self).parameters)
 
     def to_url(self) -> URL:
         """Return the URL of the metadata report, which creates its implementation.
@@ -427,7 +681,7 @@ class MetadataReportConfig:
         The address keeps its query parameters, and the fields that are set
         and ``parameters`` are added.
         """
-        url = _address_url(self.address)
+        url = _center_address(self)
         return url.replace(parameters={**to_url_parameters(self), **url.parameters})
 
 
@@ -435,10 +689,15 @@ class MetadataReportConfig:
 class ConfigCenterConfig:
     """Read configuration from a configuration center at startup.
 
-    The entry under the key ``config_file`` in ``group`` is read once. It ranks
-    above the configuration sources and below environment variables and code.
+    The global entry and then the application's entry are read once. They
+    rank above local files and below environment variables and code.
 
     Attributes:
+        protocol: Scheme when the address supplies only hosts and ports.
+        port: Port of the first host if absent from the address.
+        username: User for the connection.
+        password: Password for the connection, omitted from representations.
+        client: Name of the transport client implementation to use.
         address: Configuration center URL; its scheme selects the
             implementation, as in ``zookeeper://127.0.0.1:2181``. A cluster
             lists further hosts after commas. Query parameters reach the
@@ -448,6 +707,9 @@ class ConfigCenterConfig:
             entries are under ``/{namespace}/config``.
         group: Group of the entry; ``None`` means ``dubbo``.
         config_file: Key of the entry; ``None`` means ``dubbo.yaml``.
+        app_config_file: Key in the group named after the application,
+            read after the global entry. Defaults to ``config_file``.
+            Only a locally configured application name selects this group.
         format: Name of the parser for the entry, such as ``yaml``; ``None``
             uses the suffix of ``config_file``.
         timeout: Seconds each operation of the implementation may take; must
@@ -464,10 +726,16 @@ class ConfigCenterConfig:
             a field that is set, set one key to different values.
     """
 
-    address: str = attrs.field(validator=_address)
+    address: str = attrs.field(repr=False)
+    protocol: str | None = attrs.field(default=None, validator=non_empty)
+    port: int | None = attrs.field(default=None, validator=port_number)
+    username: str | None = None
+    password: str | None = attrs.field(default=None, repr=False)
+    client: str | None = attrs.field(default=None, metadata=url_parameter(CLIENT_KEY))
     namespace: str | None = attrs.field(default=None, metadata=url_parameter(NAMESPACE_KEY))
     group: str | None = None
     config_file: str | None = None
+    app_config_file: str | None = attrs.field(default=None, validator=non_empty)
     format: str | None = None
     timeout: float | None = attrs.field(
         default=None,
@@ -488,22 +756,28 @@ class ConfigCenterConfig:
         Raises:
             ValueError: The ``timeout`` of the registry is not whole milliseconds.
         """
-        url = _address_url(registry.address)
+        url = _center_address(registry)
         parameters: dict[str, str] = {**url.parameters, **registry.parameters}
+        if registry.client is not None:
+            parameters[CLIENT_KEY] = registry.client
+        if registry.session is not None:
+            parameters[SESSION_KEY] = to_milliseconds(registry.session)
         timeout = parameters.pop(TIMEOUT_KEY, None)
+        check = parameters.pop(CHECK_KEY, None)
         group = parameters.pop(GROUP_KEY, None) or registry.group
         namespace = parameters.pop(NAMESPACE_KEY, None) or registry.namespace
         return cls(
             address=url.replace(parameters={}).render_as_string(hide_secrets=False),
             namespace=namespace or group,
             group=group,
-            timeout=None if timeout is None else milliseconds(timeout),
+            timeout=registry.timeout if timeout is None else milliseconds(timeout),
+            check=registry.check if check is None else boolean(check),
             parameters=parameters,
         )
 
     def __attrs_post_init__(self) -> None:
         # Each key appears once in the URL that to_url builds.
-        check_address_keys(self, self.parameters, _address_url(self.address).parameters)
+        check_address_keys(self, self.parameters, _center_address(self).parameters)
 
     def to_url(self) -> URL:
         """Return the URL that creates the implementation.
@@ -512,7 +786,7 @@ class ConfigCenterConfig:
         URL parameters, with their defaults when left as ``None`` and the
         address does not set them, and ``parameters`` are added.
         """
-        url = _address_url(self.address)
+        url = _center_address(self)
         return url.replace(parameters={**to_url_parameters(self), **url.parameters})
 
 
@@ -525,8 +799,15 @@ class MethodConfig:
     nothing.
 
     Attributes:
+        content_type: Triple request media type. A call or method can override it.
+        content_types: Triple media types accepted on this service, intersected with outer settings.
         timeout: Seconds a unary call may take before it fails; must be
             positive.
+        return_response: Set to false to send one-way calls over Dubbo.
+            Triple calls require a response.
+        sent: For one-way Dubbo calls, wait for local write backpressure
+            to clear after submitting the request.
+        merger: Combine group results with the mergeable cluster.
         retries: Additional attempts after a failed call, for a reference.
         loadbalance: Name of the load balance that chooses the provider of
             each call of the method, for a reference.
@@ -549,9 +830,16 @@ class MethodConfig:
             once, for a reference; one more waits for one of them to end, up
             to its timeout, then fails as unavailable. ``None`` and 0 make
             any number.
+        parameters: Extra method parameters, without the method prefix.
+            Use the field for keys that have one.
     """
 
+    content_type: str | None = attrs.field(default=None, converter=converters.optional(media_type))
+    content_types: tuple[str, ...] | None = attrs.field(default=None, converter=converters.optional(media_types))
     timeout: float | None = attrs.field(default=None, validator=positive, metadata=_TIMEOUT)
+    return_response: bool | None = attrs.field(default=None, metadata=url_parameter(RETURN_KEY))
+    sent: bool | None = attrs.field(default=None, metadata=url_parameter(SENT_KEY))
+    merger: str | None = attrs.field(default=None, validator=non_empty, metadata=url_parameter(MERGER_KEY))
     retries: int | None = attrs.field(default=None, validator=non_negative, metadata=_RETRIES)
     loadbalance: str | None = attrs.field(default=None, metadata=_LOADBALANCE)
     sticky: bool | None = attrs.field(default=None, metadata=_STICKY)
@@ -561,6 +849,10 @@ class MethodConfig:
     tps_interval: float | None = attrs.field(default=None, validator=positive, metadata=_TPS_INTERVAL)
     deprecated: bool | None = attrs.field(default=None, metadata=_DEPRECATED)
     actives: int | None = attrs.field(default=None, validator=non_negative, metadata=_ACTIVES)
+    parameters: dict[str, str] = attrs.field(factory=dict, validator=string_map, metadata=url_nested())
+
+    def __attrs_post_init__(self) -> None:
+        check_url_keys(self, self.parameters)
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -572,6 +864,7 @@ class ServiceConfig:
     inherits the provider value.
 
     Attributes:
+        content_types: Triple media types accepted on this service, intersected with outer settings.
         group: Service group, part of the service identity.
         version: Service version, part of the service identity.
         timeout: Seconds a unary call may take before it fails; must be
@@ -581,15 +874,38 @@ class ServiceConfig:
         warmup: Seconds after a provider registers over which its weight
             rises to the full; ``None`` means 600.
         tag: Tag of the service, which calls asking for it go to first.
+        prefer_serialization: Preferred Java object formats in order,
+            followed by the explicit serialization as a fallback.
         serialization: Name of the format the messages of the service are
             encoded in, such as ``json`` over ``tri``; ``None`` means
             protobuf over ``tri`` and hessian2 over ``dubbo``.
+        scope: Serve remotely (the default), locally within this application,
+            on both paths, or on neither with ``"none"``.
+        export: Whether to serve this implementation, true by default.
+        dynamic: Whether interface registrations depend on the provider's
+            session. Overrides the provider and registry defaults.
+        path: Service path below the context path. Defaults to the interface.
+        use_java_package_as_path: Use the Java interface of a Triple
+            contract as its default path when declared.
+        register: Whether to publish the service to its registries.
+            False keeps the service available for direct calls.
+        payload: Limit in bytes for each Dubbo request and response body
+            of this service, in addition to the listener's limit.
+        owner: Owners of the service, overriding the application owner.
         registries: Names from ``DubboConfig.registries`` to register with.
         protocols: Names from ``DubboConfig.protocols`` to expose the service on.
         filters: Names of the filters each call to the service runs
-            through, the first outermost, after those its settings add.
+            through, the first outermost, after those its settings add,
+            such as ``accesslog`` and ``token``. ``default`` among them
+            places the filters the settings add, ``-name`` leaves one out
+            and ``-default`` all of them, except those that authenticate
+            or limit calls, which always run first.
         token: Secret that each call must attach, which registries publish
             to consumers; true makes a random one, false requires none.
+        threads: Concurrent handler slots. Handlers run as asynchronous
+            tasks on the event loop. Unset leaves concurrency unlimited.
+        queues: Waiting calls beyond the slots, zero by default. Set
+            to -1 for an unbounded queue.
         accesslog: Whether each call is logged at INFO to the
             ``dubbo.accesslog`` logger.
         executes: Calls of each method served at once; one more fails as
@@ -609,17 +925,47 @@ class ServiceConfig:
         ValueError: A parameter is one that a field sets.
     """
 
+    content_types: tuple[str, ...] | None = attrs.field(default=None, converter=converters.optional(media_types))
+    auth: bool | None = attrs.field(default=None, metadata=url_parameter(AUTH_KEY))
+    authenticator: str | None = attrs.field(
+        default=None,
+        validator=validators.optional(validators.in_(("basic", "accesskey"))),
+        metadata=url_parameter(AUTHENTICATOR_KEY),
+    )
+    username: str | None = attrs.field(default=None, repr=False)
+    password: str | None = attrs.field(default=None, repr=False)
+    access_key_id: str | None = attrs.field(default=None, repr=False)
+    secret_access_key: str | None = attrs.field(default=None, repr=False)
+    layer: str | None = attrs.field(default=None, metadata=url_parameter(LAYER_KEY))
     group: str | None = attrs.field(default=None, metadata=_GROUP)
     version: str | None = attrs.field(default=None, metadata=_VERSION)
     timeout: float | None = attrs.field(default=None, validator=positive, metadata=_TIMEOUT)
     weight: int | None = attrs.field(default=None, validator=non_negative, metadata=_WEIGHT)
     warmup: float | None = attrs.field(default=None, validator=non_negative, metadata=_WARMUP)
     tag: str | None = attrs.field(default=None, metadata=_TAG)
+    prefer_serialization: tuple[str, ...] | None = attrs.field(
+        default=None, validator=names, metadata=url_parameter(PREFER_SERIALIZATION_KEY, ",".join)
+    )
     serialization: str | None = attrs.field(default=None, metadata=_SERIALIZATION)
     registries: tuple[str, ...] | None = attrs.field(default=None, validator=names)
+    document: str | None = attrs.field(default=None, metadata=url_parameter(DOCUMENT_KEY))
+    scope: str | None = attrs.field(
+        default=None, validator=validators.optional(validators.in_(("local", "remote", "both", "none")))
+    )
+    export: bool | None = None
+    dynamic: bool | None = attrs.field(default=None, metadata=url_parameter(DYNAMIC_KEY))
+    payload: int | None = attrs.field(default=None, validator=positive)
+    path: str | None = attrs.field(default=None, validator=_service_path)
+    use_java_package_as_path: bool | None = None
+    register: bool | None = attrs.field(default=None, metadata=url_parameter(REGISTER_KEY))
+    owner: str | None = attrs.field(default=None, metadata=url_parameter(OWNER_KEY))
     protocols: tuple[str, ...] | None = attrs.field(default=None, validator=names)
     filters: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_SERVICE_FILTERS)
     token: bool | str | None = attrs.field(default=None, validator=_token, metadata=_TOKEN)
+    threads: int | None = attrs.field(default=None, validator=positive, metadata=url_parameter(THREADS_KEY))
+    queues: int | None = attrs.field(
+        default=None, validator=validators.optional(validators.ge(-1)), metadata=url_parameter(QUEUES_KEY)
+    )
     accesslog: bool | None = attrs.field(default=None, metadata=_ACCESSLOG)
     executes: int | None = attrs.field(default=None, validator=non_negative, metadata=_EXECUTES)
     tps: int | None = attrs.field(default=None, validator=non_negative, metadata=_TPS)
@@ -641,6 +987,8 @@ class ReferenceConfig:
     inherits the consumer value.
 
     Attributes:
+        content_type: Triple request media type. A call or method can override it.
+        http_version: HTTP version for Triple calls. Only unary HTTP formats allow "1.1".
         urls: Addresses of the providers to call directly instead of
             discovering them, as in ``tri://10.0.0.5:50051``; the scheme of
             each selects its protocol. A URL without a path calls the service
@@ -648,13 +996,41 @@ class ReferenceConfig:
             settings here produce. A reference with urls also calls the
             providers of the registries it sets itself, but not those of the
             consumer's.
+        owner: Owners of this reference, overriding the consumer default.
+        protocol: Restrict direct and discovered providers to this protocol,
+            such as ``tri``. Commas separate alternatives. By default all
+            installed protocols are eligible, as with ``*``. A ``protocol`` parameter is
+            also accepted if it agrees with this field.
         group: Group of the service to call.
         version: Version of the service to call.
         timeout: Seconds a unary call may take before it fails; must be
             positive. ``None`` takes the provider's, else 1.
+        return_response: Set to false to send one-way calls over Dubbo.
+            Triple calls require a response.
+        sent: For one-way Dubbo calls, wait for local write backpressure
+            to clear after submitting the request.
+        merger: With the mergeable cluster, combine group results using
+            the default collection merger ("true") or a named extension.
         retries: Further attempts, on providers not tried yet first, after an
             attempt fails with ``UNAVAILABLE``, as when none can take it;
             ``None`` means 2.
+        ssl_enabled: Enable TLS for this client or opt it out of application TLS.
+        scope: Use ``"local"`` for unary calls within this application with
+            no network or discovery, which pass arguments and results by
+            reference. The default is ``"remote"``.
+        init: Set to false to subscribe and check on the first call.
+        connections: Dedicated connections per provider for this reference.
+            Zero or unset shares connections with other references.
+        share_connections: Size of the shared pool, one by default. Calls
+            rotate across the available connections of the pool.
+        lazy: Connect to a discovered provider only on demand. Discovery
+            and its startup check still run when the reference opens.
+        connect_timeout: Seconds to allow a connection attempt. A
+            protocol-specific setting takes precedence.
+        reconnect: Whether to reconnect in the background after a loss.
+        reconnect_interval: Seconds between attempts instead of backoff.
+        forks: Providers called in parallel by the forking cluster. Zero
+            or a negative value calls all of them.
         cluster: Name of the cluster that makes each call through the
             providers; ``None`` means ``failover``, which makes the retries.
         loadbalance: Name of the load balance that chooses the provider of
@@ -663,7 +1039,8 @@ class ReferenceConfig:
             to while that one is available, the load balance choosing only
             when it is not; ``None`` means false.
         check: Whether startup fails with `RpcError` ``UNAVAILABLE`` when no
-            provider is connected within 3 seconds; ``None`` means true.
+            provider is connected within the consumer's startup timeout;
+            ``None`` means true.
         tag: Tag of the providers that calls go to first, when a call does
             not ask for one itself.
         serialization: Name of the format the messages of the calls are
@@ -671,6 +1048,10 @@ class ReferenceConfig:
             protobuf over ``tri`` and hessian2 over ``dubbo``.
         registries: Names from ``DubboConfig.registries`` to discover providers
             in, besides those ``urls`` names.
+        mesh_enable: Address a single Kubernetes Service over Triple.
+        provider_namespace: Service namespace, defaulting to POD_NAMESPACE or default.
+        provider_port: Mesh Service port, 80 by default.
+        unload_cluster_related: Let the proxy handle retries and routing for the single mesh URL.
         provided_by: Names of the applications that provide the service, for
             registries in ``instance`` or ``all`` mode; ``None`` looks
             them up in the registry.
@@ -693,11 +1074,47 @@ class ReferenceConfig:
         ValueError: A parameter is one that a field sets.
     """
 
+    content_type: str | None = attrs.field(default=None, converter=converters.optional(media_type))
+    http_version: str | None = attrs.field(default=None, validator=validators.optional(validators.in_(("1.1", "2"))))
     urls: tuple[str, ...] | None = attrs.field(default=None, validator=_urls)
+    owner: str | None = attrs.field(default=None, metadata=url_parameter(OWNER_KEY))
+    protocol: str | None = attrs.field(
+        default=None, validator=validators.optional(validators.instance_of(str)), metadata=_PROTOCOL
+    )
+    auth: bool | None = attrs.field(default=None, metadata=url_parameter(AUTH_KEY))
+    authenticator: str | None = attrs.field(
+        default=None,
+        validator=validators.optional(validators.in_(("basic", "accesskey"))),
+        metadata=url_parameter(AUTHENTICATOR_KEY),
+    )
+    username: str | None = attrs.field(default=None, repr=False)
+    password: str | None = attrs.field(default=None, repr=False)
+    access_key_id: str | None = attrs.field(default=None, repr=False)
+    secret_access_key: str | None = attrs.field(default=None, repr=False)
+    layer: str | None = attrs.field(default=None, metadata=url_parameter(LAYER_KEY))
     group: str | None = attrs.field(default=None, metadata=_GROUP)
     version: str | None = attrs.field(default=None, metadata=_VERSION)
     timeout: float | None = attrs.field(default=None, validator=positive, metadata=_TIMEOUT)
+    return_response: bool | None = attrs.field(default=None, metadata=url_parameter(RETURN_KEY))
+    sent: bool | None = attrs.field(default=None, metadata=url_parameter(SENT_KEY))
+    merger: str | None = attrs.field(default=None, validator=non_empty, metadata=url_parameter(MERGER_KEY))
     retries: int | None = attrs.field(default=None, validator=non_negative, metadata=_RETRIES)
+    ssl_enabled: bool | None = None
+    scope: str | None = attrs.field(default=None, validator=validators.optional(validators.in_(("local", "remote"))))
+    init: bool | None = None
+    connections: int | None = attrs.field(default=None, validator=non_negative, metadata=url_parameter(CONNECTIONS_KEY))
+    share_connections: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(SHARE_CONNECTIONS_KEY)
+    )
+    lazy: bool | None = attrs.field(default=None, metadata=url_parameter(LAZY_KEY))
+    connect_timeout: float | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(CONNECT_TIMEOUT_KEY, to_milliseconds)
+    )
+    reconnect: bool | None = attrs.field(default=None, metadata=url_parameter(RECONNECT_KEY))
+    reconnect_interval: float | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(RECONNECT_INTERVAL_KEY, to_milliseconds)
+    )
+    forks: int | None = attrs.field(default=None, metadata=url_parameter(FORKS_KEY))
     cluster: str | None = attrs.field(default=None, metadata=_CLUSTER)
     loadbalance: str | None = attrs.field(default=None, metadata=_LOADBALANCE)
     sticky: bool | None = attrs.field(default=None, metadata=_STICKY)
@@ -705,9 +1122,11 @@ class ReferenceConfig:
     tag: str | None = attrs.field(default=None, metadata=_TAG)
     serialization: str | None = attrs.field(default=None, metadata=_SERIALIZATION)
     registries: tuple[str, ...] | None = attrs.field(default=None, validator=names)
-    provided_by: tuple[str, ...] | None = attrs.field(
-        default=None, validator=names, metadata=url_parameter(PROVIDED_BY_KEY, ",".join)
-    )
+    mesh_enable: bool | None = attrs.field(default=None, metadata=url_parameter(MESH_ENABLE_KEY))
+    provider_namespace: str | None = attrs.field(default=None, validator=non_empty)
+    provider_port: int | None = attrs.field(default=None, validator=port_number)
+    unload_cluster_related: bool | None = attrs.field(default=None, metadata=url_parameter(UNLOAD_CLUSTER_RELATED_KEY))
+    provided_by: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_PROVIDED_BY)
     triple: TripleConfig = attrs.field(factory=TripleConfig, metadata=url_nested(TRIPLE_KEY))
     filters: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_REFERENCE_FILTERS)
     attempt_filters: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_ATTEMPT_FILTERS)
@@ -717,7 +1136,7 @@ class ReferenceConfig:
     methods: dict[str, MethodConfig] = attrs.field(factory=dict, metadata=url_nested())
 
     def __attrs_post_init__(self) -> None:
-        check_url_keys(self, self.parameters)
+        _check_reference_parameters(self)
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -725,6 +1144,20 @@ class ProviderConfig:
     """Defaults for every exposed service, with per-service overrides.
 
     Attributes:
+        content_types: Triple media types accepted on this service, intersected with outer settings.
+        scope: Serve remotely (the default), locally within this application,
+            on both paths, or on neither with ``"none"``.
+        export: Whether to serve configured services by default.
+        dynamic: Default for session-bound interface registrations,
+            overriding the registry's setting.
+        context_path: Default path prefix of the services.
+        use_java_package_as_path: Use the Java interface of Triple
+            contracts as their default path when declared.
+        register: Whether to publish served services by default.
+        owner: Default service owners, overriding the application owner.
+        methods: Defaults for matching method names on each service.
+            A service overrides them field by field.
+        deprecated: Whether consumers should warn when using these services.
         group: Service group, part of the service identity.
         version: Service version, part of the service identity.
         timeout: Seconds a unary call may take before it fails; must be
@@ -734,6 +1167,8 @@ class ProviderConfig:
         warmup: Seconds after a provider registers over which its weight
             rises to the full; ``None`` means 600.
         tag: Tag of the services, which calls asking for it go to first.
+        prefer_serialization: Preferred Java object formats in order,
+            followed by the explicit serialization as a fallback.
         serialization: Name of the format the messages of the services are
             encoded in, such as ``json`` over ``tri``; ``None`` means
             protobuf over ``tri`` and hessian2 over ``dubbo``.
@@ -743,9 +1178,14 @@ class ProviderConfig:
             ``None`` uses all of them.
         filters: Names of the filters each call to a service runs through,
             the first outermost, after those its settings add; ``None`` runs
-            no others.
+            no others. `ServiceConfig.filters` tells what ``default`` and
+            ``-name`` do.
         token: Secret that each call must attach, which registries publish
             to consumers; true makes a random one, false requires none.
+        threads: Concurrent handler slots. Handlers run as asynchronous
+            tasks on the event loop. Unset leaves concurrency unlimited.
+        queues: Waiting calls beyond the slots, zero by default. Set
+            to -1 for an unbounded queue.
         accesslog: Whether each call is logged at INFO to the
             ``dubbo.accesslog`` logger.
         executes: Calls of each method served at once; one more fails as
@@ -764,22 +1204,53 @@ class ProviderConfig:
         ValueError: A parameter is one that a field sets.
     """
 
+    content_types: tuple[str, ...] | None = attrs.field(default=None, converter=converters.optional(media_types))
+    auth: bool | None = attrs.field(default=None, metadata=url_parameter(AUTH_KEY))
+    authenticator: str | None = attrs.field(
+        default=None,
+        validator=validators.optional(validators.in_(("basic", "accesskey"))),
+        metadata=url_parameter(AUTHENTICATOR_KEY),
+    )
+    username: str | None = attrs.field(default=None, repr=False)
+    password: str | None = attrs.field(default=None, repr=False)
+    access_key_id: str | None = attrs.field(default=None, repr=False)
+    secret_access_key: str | None = attrs.field(default=None, repr=False)
+    layer: str | None = attrs.field(default=None, metadata=url_parameter(LAYER_KEY))
     group: str | None = attrs.field(default=None, metadata=_GROUP)
     version: str | None = attrs.field(default=None, metadata=_VERSION)
     timeout: float | None = attrs.field(default=None, validator=positive, metadata=_TIMEOUT)
     weight: int | None = attrs.field(default=None, validator=non_negative, metadata=_WEIGHT)
     warmup: float | None = attrs.field(default=None, validator=non_negative, metadata=_WARMUP)
     tag: str | None = attrs.field(default=None, metadata=_TAG)
+    prefer_serialization: tuple[str, ...] | None = attrs.field(
+        default=None, validator=names, metadata=url_parameter(PREFER_SERIALIZATION_KEY, ",".join)
+    )
     serialization: str | None = attrs.field(default=None, metadata=_SERIALIZATION)
     registries: tuple[str, ...] | None = attrs.field(default=None, validator=names)
+    document: str | None = attrs.field(default=None, metadata=url_parameter(DOCUMENT_KEY))
+    scope: str | None = attrs.field(
+        default=None, validator=validators.optional(validators.in_(("local", "remote", "both", "none")))
+    )
+    export: bool | None = None
+    dynamic: bool | None = attrs.field(default=None, metadata=url_parameter(DYNAMIC_KEY))
+    context_path: str | None = attrs.field(default=None, validator=_service_path)
+    use_java_package_as_path: bool | None = None
+    register: bool | None = attrs.field(default=None, metadata=url_parameter(REGISTER_KEY))
+    owner: str | None = attrs.field(default=None, metadata=url_parameter(OWNER_KEY))
     protocols: tuple[str, ...] | None = attrs.field(default=None, validator=names)
     filters: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_SERVICE_FILTERS)
     token: bool | str | None = attrs.field(default=None, validator=_token, metadata=_TOKEN)
+    threads: int | None = attrs.field(default=None, validator=positive, metadata=url_parameter(THREADS_KEY))
+    queues: int | None = attrs.field(
+        default=None, validator=validators.optional(validators.ge(-1)), metadata=url_parameter(QUEUES_KEY)
+    )
     accesslog: bool | None = attrs.field(default=None, metadata=_ACCESSLOG)
     executes: int | None = attrs.field(default=None, validator=non_negative, metadata=_EXECUTES)
     tps: int | None = attrs.field(default=None, validator=non_negative, metadata=_TPS)
     tps_interval: float | None = attrs.field(default=None, validator=positive, metadata=_TPS_INTERVAL)
     parameters: dict[str, str] = attrs.field(factory=dict, validator=string_map, metadata=url_nested())
+    deprecated: bool | None = attrs.field(default=None, metadata=_DEPRECATED)
+    methods: dict[str, MethodConfig] = attrs.field(factory=dict, metadata=url_nested())
     services: dict[str, ServiceConfig] = attrs.field(factory=dict)
 
     def __attrs_post_init__(self) -> None:
@@ -791,13 +1262,51 @@ class ConsumerConfig:
     """Defaults for every referenced service, with per-reference overrides.
 
     Attributes:
+        content_type: Triple request media type. A call or method can override it.
+        http_version: HTTP version for Triple calls. Only unary HTTP formats allow "1.1".
+        owner: Default reference owners, overriding the application owner.
+        protocol: Comma-separated protocols allowed by default. A reference
+            may select its own or use ``*`` to allow every installed protocol.
+        mesh_enable: Address a single Kubernetes Service over Triple.
+        provider_namespace: Service namespace, defaulting to POD_NAMESPACE or default.
+        provider_port: Mesh Service port, 80 by default.
+        unload_cluster_related: Let the proxy handle retries and routing for the single mesh URL.
+        provided_by: Applications to discover by instance when the
+            reference does not select its own.
+        methods: Defaults by method name for references that have that
+            method. A reference overrides them field by field.
+        check_reference_timeout: Seconds to wait at startup for all checked
+            references to become available, 3 by default. Zero checks once.
         group: Group of the services to call.
         version: Version of the services to call.
         timeout: Seconds a unary call may take before it fails; must be
             positive. ``None`` takes the provider's, else 1.
+        return_response: Set to false to send one-way calls over Dubbo.
+            Triple calls require a response.
+        sent: For one-way Dubbo calls, wait for local write backpressure
+            to clear after submitting the request.
+        merger: With the mergeable cluster, combine group results using
+            the default collection merger ("true") or a named extension.
         retries: Further attempts, on providers not tried yet first, after an
             attempt fails with ``UNAVAILABLE``, as when none can take it;
             ``None`` means 2.
+        ssl_enabled: Enable TLS for this client or opt it out of application TLS.
+        scope: Use ``"local"`` for unary calls within this application with
+            no network or discovery, which pass arguments and results by
+            reference. The default is ``"remote"``.
+        init: Set to false to subscribe and check on the first call.
+        connections: Dedicated connections per provider for this reference.
+            Zero or unset shares connections with other references.
+        share_connections: Size of the shared pool, one by default. Calls
+            rotate across the available connections of the pool.
+        lazy: Connect to a discovered provider only on demand. Discovery
+            and its startup check still run when the reference opens.
+        connect_timeout: Seconds to allow a connection attempt. A
+            protocol-specific setting takes precedence.
+        reconnect: Whether to reconnect in the background after a loss.
+        reconnect_interval: Seconds between attempts instead of backoff.
+        forks: Providers called in parallel by the forking cluster. Zero
+            or a negative value calls all of them.
         cluster: Name of the cluster that makes each call through the
             providers; ``None`` means ``failover``, which makes the retries.
         loadbalance: Name of the load balance that chooses the provider of
@@ -806,7 +1315,8 @@ class ConsumerConfig:
             to while that one is available, the load balance choosing only
             when it is not; ``None`` means false.
         check: Whether startup fails with `RpcError` ``UNAVAILABLE`` when no
-            provider is connected within 3 seconds; ``None`` means true.
+            provider is connected within ``check_reference_timeout`` seconds;
+            ``None`` means true.
         tag: Tag of the providers that calls go to first, when a call does
             not ask for one itself.
         serialization: Name of the format the messages of the calls are
@@ -834,10 +1344,56 @@ class ConsumerConfig:
         ValueError: A parameter is one that a field sets.
     """
 
+    content_type: str | None = attrs.field(default=None, converter=converters.optional(media_type))
+    http_version: str | None = attrs.field(default=None, validator=validators.optional(validators.in_(("1.1", "2"))))
+    owner: str | None = attrs.field(default=None, metadata=url_parameter(OWNER_KEY))
+    protocol: str | None = attrs.field(
+        default=None, validator=validators.optional(validators.instance_of(str)), metadata=_PROTOCOL
+    )
+    mesh_enable: bool | None = attrs.field(default=None, metadata=url_parameter(MESH_ENABLE_KEY))
+    provider_namespace: str | None = attrs.field(default=None, validator=non_empty)
+    provider_port: int | None = attrs.field(default=None, validator=port_number)
+    unload_cluster_related: bool | None = attrs.field(default=None, metadata=url_parameter(UNLOAD_CLUSTER_RELATED_KEY))
+    provided_by: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_PROVIDED_BY)
+    check_reference_timeout: float | None = attrs.field(default=None, validator=non_negative)
+    threads: int | None = attrs.field(default=None, validator=positive, metadata=url_parameter(THREADS_KEY))
+    queues: int | None = attrs.field(
+        default=None, validator=validators.optional(validators.ge(-1)), metadata=url_parameter(QUEUES_KEY)
+    )
+    auth: bool | None = attrs.field(default=None, metadata=url_parameter(AUTH_KEY))
+    authenticator: str | None = attrs.field(
+        default=None,
+        validator=validators.optional(validators.in_(("basic", "accesskey"))),
+        metadata=url_parameter(AUTHENTICATOR_KEY),
+    )
+    username: str | None = attrs.field(default=None, repr=False)
+    password: str | None = attrs.field(default=None, repr=False)
+    access_key_id: str | None = attrs.field(default=None, repr=False)
+    secret_access_key: str | None = attrs.field(default=None, repr=False)
+    layer: str | None = attrs.field(default=None, metadata=url_parameter(LAYER_KEY))
     group: str | None = attrs.field(default=None, metadata=_GROUP)
     version: str | None = attrs.field(default=None, metadata=_VERSION)
     timeout: float | None = attrs.field(default=None, validator=positive, metadata=_TIMEOUT)
+    return_response: bool | None = attrs.field(default=None, metadata=url_parameter(RETURN_KEY))
+    sent: bool | None = attrs.field(default=None, metadata=url_parameter(SENT_KEY))
+    merger: str | None = attrs.field(default=None, validator=non_empty, metadata=url_parameter(MERGER_KEY))
     retries: int | None = attrs.field(default=None, validator=non_negative, metadata=_RETRIES)
+    ssl_enabled: bool | None = None
+    scope: str | None = attrs.field(default=None, validator=validators.optional(validators.in_(("local", "remote"))))
+    init: bool | None = None
+    connections: int | None = attrs.field(default=None, validator=non_negative, metadata=url_parameter(CONNECTIONS_KEY))
+    share_connections: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(SHARE_CONNECTIONS_KEY)
+    )
+    lazy: bool | None = attrs.field(default=None, metadata=url_parameter(LAZY_KEY))
+    connect_timeout: float | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(CONNECT_TIMEOUT_KEY, to_milliseconds)
+    )
+    reconnect: bool | None = attrs.field(default=None, metadata=url_parameter(RECONNECT_KEY))
+    reconnect_interval: float | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(RECONNECT_INTERVAL_KEY, to_milliseconds)
+    )
+    forks: int | None = attrs.field(default=None, metadata=url_parameter(FORKS_KEY))
     cluster: str | None = attrs.field(default=None, metadata=_CLUSTER)
     loadbalance: str | None = attrs.field(default=None, metadata=_LOADBALANCE)
     sticky: bool | None = attrs.field(default=None, metadata=_STICKY)
@@ -851,10 +1407,20 @@ class ConsumerConfig:
     routers: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_ROUTERS)
     actives: int | None = attrs.field(default=None, validator=non_negative, metadata=_ACTIVES)
     parameters: dict[str, str] = attrs.field(factory=dict, validator=string_map, metadata=url_nested())
+    methods: dict[str, MethodConfig] = attrs.field(factory=dict, metadata=url_nested())
     references: dict[str, ReferenceConfig] = attrs.field(factory=dict)
 
     def __attrs_post_init__(self) -> None:
-        check_url_keys(self, self.parameters)
+        _check_reference_parameters(self)
+
+
+def _check_reference_parameters(config: ReferenceConfig | ConsumerConfig) -> None:
+    protocol = config.parameters.get(PROTOCOL_KEY, config.protocol)
+    if config.protocol is not None and protocol != config.protocol:
+        raise ValueError("the protocol field and the 'protocol' parameter disagree")
+    if protocol is not None and not comma_separated(protocol):
+        raise ValueError("protocol needs at least one protocol name")
+    check_url_keys(config, {key: value for key, value in config.parameters.items() if key != PROTOCOL_KEY})
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -899,6 +1465,15 @@ class TLSConfig:
         cafile: PEM file of the certificates to trust. A client trusts them
             instead of the system certificates; a server with them requires
             each client to present a certificate they sign.
+        key_password: Password of the encrypted private key. Kept local.
+        server_certfile: The server certificate chain, overriding the shared setting.
+        server_keyfile: The server private key, overriding the shared setting.
+        server_cafile: The server trust store, overriding the shared setting.
+        server_key_password: The server private key password, overriding the shared setting.
+        client_certfile: The client certificate chain, overriding the shared setting.
+        client_keyfile: The client private key, overriding the shared setting.
+        client_cafile: The client trust store, overriding the shared setting.
+        client_key_password: The client private key password, overriding the shared setting.
         server_hostname: Name a client checks the server certificate carries;
             ``None`` takes the host of the provider.
         server_context: Context of the servers, in place of the files; only
@@ -916,6 +1491,15 @@ class TLSConfig:
     cafile: str | None = attrs.field(
         default=None, converter=converters.optional(os.fspath), metadata=url_parameter(CA_CERT_FILE_KEY)
     )
+    key_password: str | None = attrs.field(default=None, repr=False)
+    server_certfile: str | None = attrs.field(default=None, converter=converters.optional(os.fspath))
+    server_keyfile: str | None = attrs.field(default=None, converter=converters.optional(os.fspath))
+    server_cafile: str | None = attrs.field(default=None, converter=converters.optional(os.fspath))
+    server_key_password: str | None = attrs.field(default=None, repr=False)
+    client_certfile: str | None = attrs.field(default=None, converter=converters.optional(os.fspath))
+    client_keyfile: str | None = attrs.field(default=None, converter=converters.optional(os.fspath))
+    client_cafile: str | None = attrs.field(default=None, converter=converters.optional(os.fspath))
+    client_key_password: str | None = attrs.field(default=None, repr=False)
     server_hostname: str | None = attrs.field(default=None, metadata=url_parameter(TLS_SERVER_NAME_KEY))
     server_context: ssl.SSLContext | None = attrs.field(
         default=None, validator=validators.optional(validators.instance_of(ssl.SSLContext))
@@ -940,6 +1524,8 @@ class DubboConfig:
         config_center: Where to read further configuration and the rules
             that change calls; ``None`` uses a registry that serves as one,
             if any.
+        metadata_reports: Separate reports keyed by registry name. An
+            entry takes precedence over a shared report.
         metadata_report: Where application-level discovery stores metadata
             and the applications of each interface; ``None`` stores them in
             each registry.
@@ -964,12 +1550,14 @@ class DubboConfig:
     consumer: ConsumerConfig = attrs.field(factory=ConsumerConfig)
     config_center: ConfigCenterConfig | None = None
     metadata_report: MetadataReportConfig | None = None
+    metadata_reports: dict[str, MetadataReportConfig] = attrs.field(factory=dict)
     tls: TLSConfig | None = None
     shutdown: ShutdownConfig = attrs.field(factory=ShutdownConfig)
 
     def __attrs_post_init__(self) -> None:
         if self.registries and self.application.name is None:
             raise ValueError("application.name is required once a registry is defined")
+        _check_names("metadata_reports", tuple(self.metadata_reports), self.registries, "registry")
 
         if self.application.advertised_port is not None:
             sharing = [name for name, protocol in self.protocols.items() if protocol.advertised_port is None]

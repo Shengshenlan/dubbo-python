@@ -28,10 +28,10 @@ import pytest
 from google.protobuf.wrappers_pb2 import StringValue
 
 import dubbo
-import dubbo.application as application_module
 from dubbo import Dubbo, DubboError, RpcError, Status
 from dubbo.cluster import Router
 from dubbo.config import (
+    ConfigError,
     ConsumerConfig,
     ProtocolConfig,
     ProviderConfig,
@@ -107,6 +107,24 @@ def _client(urls, **settings):
     return Dubbo(APP, consumer=ConsumerConfig(references={"com.example.UserService": reference}), env_prefix=None)
 
 
+async def test_a_reference_skips_direct_urls_of_other_protocols(exported_urls):
+    async with _provider(exported_urls) as url:
+        client = _client(["dubbo://127.0.0.1:1", url], protocol="tri")
+        users = client.refer(UserService)
+
+        async with client:
+            assert await users.get_user(StringValue(value="2")) == StringValue(value="user 2")
+
+
+async def test_a_reference_without_a_matching_direct_url_fails_even_without_a_connection_check():
+    client = _client(["dubbo://127.0.0.1:1"], parameters={"protocol": "tri"}, check=False)
+    client.refer(UserService)
+
+    with pytest.raises(ConfigError, match=r"UserService.*protocol.*tri"):
+        async with client:
+            pytest.fail("the only direct URL uses dubbo")
+
+
 async def test_a_reference_calls_the_service_of_its_group_in_another_application(exported_urls):
     async with _provider(exported_urls, provider=ProviderConfig(group="blue")) as url:
         client = _client([url.replace(parameters={})], group="blue")
@@ -167,8 +185,6 @@ async def test_exported_services_use_triple_when_no_protocol_is_configured(expor
             pass
 
 
-# Windows refuses the connection after its own retries, in real time.
-@pytest.mark.real_clock
 async def test_the_default_server_closes_when_the_application_stops(exported_urls, default_port_zero):
     app = Dubbo(APP, env_prefix=None)
     app.export(UserServiceImpl())
@@ -349,11 +365,7 @@ async def test_round_robin_configuration_alternates_between_providers(exported_u
 
 
 @pytest.mark.parametrize("delay", [0, 0.05], ids=["at-once", "after-a-lifespan"])
-async def test_a_reference_that_checks_fails_the_start_when_its_provider_refuses_whatever_the_timing(
-    monkeypatch, delay
-):
-    monkeypatch.setattr(application_module, "_CHECK_GRACE", 0.5)
-
+async def test_a_reference_that_checks_fails_the_start_when_its_provider_refuses_whatever_the_timing(delay, on_time):
     @asynccontextmanager
     async def lifespan(app):
         await anyio.sleep(delay)
@@ -362,15 +374,20 @@ async def test_a_reference_that_checks_fails_the_start_when_its_provider_refuses
     # Nothing listens on port 1, so every attempt to connect is refused.
     client = Dubbo(
         APP,
-        consumer=ConsumerConfig(references={"com.example.UserService": ReferenceConfig(urls=("tri://127.0.0.1:1",))}),
+        consumer=ConsumerConfig(
+            check_reference_timeout=0.5,
+            references={"com.example.UserService": ReferenceConfig(urls=("tri://127.0.0.1:1",))},
+        ),
         lifespan=lifespan,
         env_prefix=None,
     )
     client.refer(UserService)
 
+    started = anyio.current_time()
     with pytest.raises(RpcError, match=r"no provider of com\.example\.UserService is available"):
         async with client:
             pass
+    on_time(anyio.current_time() - started, delay + 0.5)
 
 
 async def test_a_provider_whose_host_answers_no_connection_does_not_hold_up_calls(exported_urls):
@@ -429,8 +446,6 @@ async def test_least_active_configuration_avoids_a_provider_with_an_inflight_cal
     assert answers == [f"{prefix} 1"] * 2
 
 
-# Windows refuses the connection after its own retries, in real time.
-@pytest.mark.real_clock
 async def test_export_failure_releases_the_servers_already_opened(exported_urls, isolated_extensions):
     from dubbo.transport.http import HttpServer
     from dubbo.transport.http.aio import AioHttpServer
@@ -458,6 +473,32 @@ async def test_export_failure_releases_the_servers_already_opened(exported_urls,
     (url,) = exported_urls
     with pytest.raises(OSError, match="connection attempts failed"):
         await anyio.connect_tcp(url.host, url.port)
+
+
+@dubbo.service("com.example.Counter")
+class Counter:
+    async def add(self, value: int) -> int:
+        return value + 1
+
+
+@pytest.mark.parametrize("protocol", ["tri", "dubbo"])
+async def test_an_integer_out_of_the_range_of_its_java_type_is_refused_over_either_protocol(protocol):
+    server = Dubbo(APP, protocols={protocol: ProtocolConfig(name=protocol, host="127.0.0.1", port=0)}, env_prefix=None)
+    server.export(Counter(), config=ServiceConfig(serialization="hessian2"))
+    client = Dubbo(APP, env_prefix=None)
+
+    async with server:
+        url = str(server.exported_urls[0].replace(parameters={"serialization": "hessian2"}))
+        counter = client.refer(Counter, url=url)
+        async with client:
+            largest = await counter.add(2**31 - 2)
+            # The argument is refused before it is sent, and the answer before the service sends it.
+            with pytest.raises(RpcError, match="out of range for Java type int"):
+                await counter.add(2**31)
+            with pytest.raises(RpcError, match="out of range for Java type int"):
+                await counter.add(2**31 - 1)
+
+    assert largest == 2**31 - 1
 
 
 @dubbo.service("com.example.Echo")
@@ -665,6 +706,54 @@ async def test_cancelling_an_application_cancels_its_running_calls(exported_urls
                 await cancelled.wait()
 
 
+@pytest.mark.parametrize("cancel", ["scope", "task"], ids=["by-an-anyio-cancel-scope", "by-asyncio"])
+async def test_an_application_cancelled_from_outside_stops_at_once_whoever_cancels_it(cancel, exported_urls, on_time):
+    entered = anyio.Event()
+
+    class Orders(OrderService):
+        async def place(self, user):
+            entered.set()
+            await anyio.sleep_forever()
+
+    app = Dubbo(APP, protocols=_protocols(), env_prefix=None)
+    app.export(Orders())
+    ready, failed = anyio.Event(), anyio.Event()
+    owner = anyio.CancelScope()
+
+    async def serve():
+        with owner:
+            async with app:
+                ready.set()
+                await anyio.sleep_forever()
+
+    async def place(orders):
+        with pytest.raises(RpcError, match="CANCELLED: the HTTP/2 stream"):
+            await orders.place(StringValue(value="3"))
+        failed.set()
+
+    serving = asyncio.ensure_future(serve())
+    await ready.wait()
+    client = Dubbo(APP, env_prefix=None)
+    orders = client.refer(OrderService, url=str(exported_urls[-1]))
+    async with client, anyio.create_task_group() as tasks:
+        tasks.start_soon(place, orders)
+        await entered.wait()
+        started = anyio.current_time()
+
+        if cancel == "scope":
+            owner.cancel()
+            await serving
+        else:
+            serving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await serving
+        stopped = anyio.current_time()
+        await failed.wait()
+
+    # A graceful stop would wait for the call, 10 seconds by default.
+    on_time(stopped - started, 0)
+
+
 async def test_the_lifespan_holds_what_the_services_use_from_before_they_serve_until_they_drain(exported_urls):
     state, entered, release = {"resource": "none", "served": None}, anyio.Event(), anyio.Event()
 
@@ -831,3 +920,121 @@ async def test_starting_and_stopping_are_logged_with_the_addresses_served(export
             port = exported_urls[-1].port
 
     assert caplog.messages == [f"Started orders, serving on tri://127.0.0.1:{port}", "Stopped orders"]
+
+
+async def test_local_and_remote_exports_share_the_handler_but_local_calls_have_their_own_deadline():
+    app = Dubbo(APP, protocols=_protocols())
+    app.export(Holding("local", anyio.Event(), anyio.Event()), config=ServiceConfig(scope="both"))
+    users = app.refer(UserService, config=ReferenceConfig(scope="local", timeout=0.01))
+    async with app:
+        assert {url.protocol for url in app.exported_urls} == {"tri"}
+        with pytest.raises(RpcError) as failure:
+            await users.get_user(StringValue(value="hold"))
+        assert failure.value.status is Status.DEADLINE_EXCEEDED
+        address = next(url for url in app.exported_urls if url.protocol == "tri")
+        client = Dubbo(APP)
+        remote = client.refer(UserService, url=str(address.replace(parameters={})))
+        async with client:
+            assert (await remote.get_user(StringValue(value="alice"))).value == "local alice"
+
+
+@pytest.mark.parametrize("protocol", ["tri", "dubbo"])
+@pytest.mark.parametrize("scheme", ["basic", "accesskey"])
+async def test_authentication_verifies_every_attempt_before_the_handler(protocol, scheme):
+    calls = []
+
+    class Counting(CartServiceImpl):
+        async def items(self, owner, limit=10):
+            calls.append(owner)
+            return [owner]
+
+    def settings(secret):
+        if scheme == "basic":
+            return {"auth": True, "username": "alice", "password": secret}
+        return {"auth": True, "authenticator": scheme, "access_key_id": "test", "secret_access_key": secret}
+
+    service = ServiceConfig(serialization="hessian2", group="blue", version="1.2", **settings("private-test"))
+    app = Dubbo(APP, protocols={protocol: ProtocolConfig(host="127.0.0.1", port=0)})
+    app.export(Counting(), config=service)
+    async with app:
+        (url,) = app.exported_urls
+        assert "private-test" not in repr(service) + repr(url) + url.render_as_string(hide_secrets=False) + repr(
+            url.attributes
+        )
+        client = Dubbo(APP)
+
+        def cart(name, credentials):
+            return client.refer(
+                CartService,
+                name=name,
+                config=ReferenceConfig(
+                    urls=(str(url.replace(parameters={})),),
+                    group="blue",
+                    version="1.2",
+                    serialization="hessian2",
+                    retries=0,
+                    **credentials,
+                ),
+            )
+
+        valid = cart("valid", settings("private-test"))
+        missing = cart("missing", {})
+        wrong = cart("wrong", settings("wrong-key"))
+        async with client:
+            for denied in (missing, wrong):
+                with pytest.raises(RpcError):
+                    await denied.items("no")
+            assert await valid.items("yes") == ["yes"]
+            assert calls == ["yes"]
+
+
+async def test_incomplete_service_credentials_are_rejected_before_binding():
+    app = Dubbo(APP)
+    app.export(UserServiceImpl(), config=ServiceConfig(auth=True, username="alice"))
+    with pytest.raises(ConfigError, match="basic auth"):
+        async with app:
+            pytest.fail("unsigned service opened")
+
+
+@pytest.mark.parametrize("verbose", [True, False])
+async def test_triple_verbose_logs_only_route_metadata_for_the_configured_listener(verbose, caplog):
+    server = Dubbo(APP, protocols=_protocols(verbose=verbose))
+    server.export(UserServiceImpl())
+    async with server:
+        client = Dubbo(APP)
+        users = client.refer(UserService, url=str(server.exported_urls[0].replace(parameters={})))
+        caplog.set_level("INFO", logger="dubbo.protocol.triple.grpc.server")
+        async with client:
+            with dubbo.outgoing({"authorization": "secret-attachment"}):
+                await users.get_user(StringValue(value="private-body"))
+    assert ("Triple accepted com.example.UserService.getUser" in caplog.text) is verbose
+    assert "secret-attachment" not in caplog.text
+    assert "private-body" not in caplog.text
+
+
+@pytest.mark.parametrize(("bypass", "attempts"), [(True, 1), (False, 3)])
+async def test_mesh_cluster_bypass_avoids_duplicate_retries(bypass, attempts, isolated_extensions):
+    calls = []
+
+    class Busy:
+        def __init__(self, url):
+            pass
+
+        async def invoke(self, call_next, invocation):
+            calls.append(invocation.method)
+            return Result(error=RpcError(Status.UNAVAILABLE, "try again"))
+
+    extensions.register(Filter, "busy", Busy)
+    server = Dubbo(APP, protocols=_protocols())
+    server.export(UserServiceImpl(), config=ServiceConfig(filters=("busy",)))
+    async with server:
+        client = Dubbo(APP)
+        users = client.refer(
+            UserService,
+            url=str(server.exported_urls[0].replace(parameters={})),
+            config=ReferenceConfig(mesh_enable=True, unload_cluster_related=bypass, retries=2),
+        )
+        async with client:
+            with pytest.raises(RpcError):
+                await users.get_user(StringValue(value="7"))
+    assert calls == ["getUser"] * attempts

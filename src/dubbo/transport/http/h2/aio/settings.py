@@ -29,10 +29,12 @@ from dubbo.constants import (
     DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_MAX_CONCURRENT_STREAMS,
     DEFAULT_MAX_HEADER_LIST_SIZE,
+    HEADER_TABLE_SIZE_KEY,
     INITIAL_WINDOW_SIZE_KEY,
     KEEP_ALIVE_INTERVAL_KEY,
     KEEP_ALIVE_TIMEOUT_KEY,
     MAX_CONCURRENT_STREAMS_KEY,
+    MAX_FRAME_SIZE_KEY,
     MAX_HEADER_LIST_SIZE_KEY,
 )
 from dubbo.url import URL
@@ -103,6 +105,16 @@ def h2_settings(url: URL, *, server: bool) -> H2ConnectionConfig:
         ngh2.Setting.INITIAL_WINDOW_SIZE: stream_window,
         ngh2.Setting.MAX_HEADER_LIST_SIZE: max_header_list,
     }
+    for key, setting in (
+        (MAX_FRAME_SIZE_KEY, ngh2.Setting.MAX_FRAME_SIZE),
+        (HEADER_TABLE_SIZE_KEY, ngh2.Setting.HEADER_TABLE_SIZE),
+    ):
+        if (value := url.get_parameter(key, int, None)) is not None:
+            if key == MAX_FRAME_SIZE_KEY and not 16384 <= value <= 16777215:
+                raise ValueError(f"{key} must be between 16384 and 16777215")
+            if key == HEADER_TABLE_SIZE_KEY and not 0 <= value <= 0xFFFFFFFF:
+                raise ValueError(f"{key} must be an unsigned 32-bit integer")
+            settings[setting] = value
     if not server:
         settings[ngh2.Setting.ENABLE_PUSH] = 0
     elif url.get_parameter(_ENABLE_CONNECT_PROTOCOL_KEY, boolean, False):

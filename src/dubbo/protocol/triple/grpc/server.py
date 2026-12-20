@@ -17,15 +17,19 @@
 
 import asyncio
 import functools
+import logging
 from collections.abc import Collection, Mapping
 from http import HTTPStatus
 from typing import Any, cast
 
 import anyio
+import attrs
 from multidict import MultiDict
 
 from dubbo.compression import Compressor
 from dubbo.exceptions import EndOfStream, RemoteError, RpcError, Status
+from dubbo.protocol.java import select_overload
+from dubbo.protocol.media import WRAPPERS, is_http, media_header, parse_media
 from dubbo.rpc.definition import RpcType
 from dubbo.rpc.invocation import Result
 from dubbo.rpc.stream import Stream
@@ -33,7 +37,9 @@ from dubbo.serialization import Codec
 from dubbo.transport.http.headers import HttpHeader
 
 from ..attachments import attachment_headers
+from ..exceptions import SignatureMismatch
 from ..headers import HTTP_OK, TripleHeader
+from ..messages import WrappedCodec, read_wrapper
 from ..routes import RequestKey, ServedMethod, invoke
 from ..settings import TripleSettings
 from ..streams import TRANSPORT_ERRORS, Headers, HttpServerStream
@@ -45,6 +51,8 @@ __all__ = ["serve"]
 
 
 # The trailers of a call that ends OK without attachments, the common case.
+_logger = logging.getLogger(__name__)
+
 _TRAILERS_OK = tuple(status_headers(None))
 # The tri-exception-code of a response that is an exception the method threw: BIZ_EXCEPTION of RpcException.
 _THROWN = b"3"
@@ -70,12 +78,23 @@ async def serve(
     try:
         route, timeout, compressor = _accept(fields, routes, settings, unexported)
     except _Rejected as rejected:
+        if settings.verbose:
+            _logger.info("Triple rejected a request with %s", rejected.error.status.name)
         await _reject(stream, rejected.error, rejected.http_status, rejected.headers)
         return
 
     # The response headers are made once and sent with the first message, or with the trailers.
+    if settings.verbose:
+        _logger.info(
+            "Triple accepted %s.%s (%s), timeout=%s",
+            route.service.key,
+            route.method.name,
+            route.method.rpc_type.value,
+            timeout,
+        )
     response_compressor = _response_compressor(fields, settings)
     response_headers = _response_headers(
+        route.media,
         route.subtype,
         settings.compressors.accept_encoding,
         settings.encoding if response_compressor is not None else None,
@@ -134,8 +153,8 @@ def _accept(
     Raises:
         _Rejected: The request is not one the routes can serve.
     """
-    subtype = content_subtype(fields.get(HttpHeader.CONTENT_TYPE))
-    if subtype is None:
+    subtype, media = _request_format(fields.get(HttpHeader.CONTENT_TYPE))
+    if subtype is None and media not in WRAPPERS:
         error = RpcError(
             Status.INVALID_ARGUMENT, f"invalid gRPC request content-type {quoted(fields.get(HttpHeader.CONTENT_TYPE))}"
         )
@@ -173,7 +192,17 @@ def _accept(
         raise _Rejected(RpcError(Status.UNIMPLEMENTED, message))
 
     # A content type without a subtype is protobuf, as gRPC defines it.
-    if (subtype or b"proto") != route.subtype:
+    if route.formats is not None:
+        if media is None or is_http(media) or media not in route.formats:
+            raise _Rejected(
+                RpcError(Status.INVALID_ARGUMENT, "unsupported Triple content type"), HTTPStatus.UNSUPPORTED_MEDIA_TYPE
+            )
+        route = attrs.evolve(route, messages=route.formats[media], media=media)
+    elif media in WRAPPERS:
+        raise _Rejected(
+            RpcError(Status.INVALID_ARGUMENT, "explicit Wrapper is not enabled"), HTTPStatus.UNSUPPORTED_MEDIA_TYPE
+        )
+    elif (subtype or b"proto") != route.subtype:
         raise _Rejected(RpcError(Status.INTERNAL, f"no codec for content-subtype {quoted(subtype)}"))
 
     try:
@@ -194,12 +223,21 @@ def _response_compressor(fields: Mapping[bytes, bytes], settings: TripleSettings
     return settings.compressor if settings.encoding in (name.strip() for name in accepted) else None
 
 
+@functools.lru_cache(maxsize=128)
+def _request_format(value: bytes | None) -> tuple[bytes | None, str | None]:
+    """Return the gRPC subtype and the Triple content type that the content-type ``value`` of a request names.
+
+    The values that callers send are few, so the answers for the last of them are kept.
+    """
+    return content_subtype(value), parse_media((value or b"").decode("latin1"))
+
+
 @functools.cache
-def _response_headers(subtype: bytes, accept_encoding: bytes, encoding: bytes | None) -> Headers:
-    """Return the headers that start every response in the format ``subtype`` names."""
+def _response_headers(media: str | None, subtype: bytes, accept_encoding: bytes, encoding: bytes | None) -> Headers:
+    """Return the headers that start every response in the content type ``media``, else of the gRPC ``subtype``."""
     headers: Headers = (
         (HttpHeader.STATUS, HTTP_OK),
-        (HttpHeader.CONTENT_TYPE, content_type(subtype.decode())),
+        (HttpHeader.CONTENT_TYPE, media_header(media) if media else content_type(subtype.decode())),
         (GrpcHeader.ACCEPT_ENCODING, accept_encoding),
     )
     return headers if encoding is None else (*headers, (GrpcHeader.ENCODING, encoding))
@@ -222,6 +260,7 @@ class _Call:
         self._requests = MessageReader(stream, settings.max_message_size, compressor)
         self._response_headers = response_headers
         self._response_compressor = response_compressor
+        self._max_response = settings.max_response_message_size
         self._headers_sent = False
 
     async def finish(self, error: RpcError | None, attachments: Mapping[str, str | bytes]) -> None:
@@ -251,7 +290,10 @@ class _Call:
         The response starts with ``headers``, those of every response by default.
         """
         try:
-            data = frame(codec.encode((value,)), self._response_compressor)
+            data = frame(codec.encode((value,)), self._response_compressor, max_size=self._max_response)
+        except RpcError as error:
+            await self.finish(error, attachments)
+            return
         except TypeError as error:
             await self.finish(RpcError(Status.INTERNAL, f"cannot encode the response: {error}"), attachments)
             return
@@ -277,9 +319,34 @@ class _Call:
             raise EndOfStream
 
         try:
+            if self._route.overloads is not None or (
+                self._route.media and isinstance(self._route.messages.request, WrappedCodec)
+            ):
+                wrapper = read_wrapper(message)
+                if self._route.overloads is not None:
+                    media = self._route.media
+                    self._route = select_overload(
+                        self._route.method.name,
+                        self._route.overloads,
+                        tuple(wrapper.argTypes) or None,
+                        len(wrapper.args),
+                    )
+                    if media is not None:
+                        assert self._route.formats is not None
+                        self._route = attrs.evolve(self._route, media=media, messages=self._route.formats[media])
+                if self._route.media and wrapper.serializeType == "hessian2":
+                    # Reply with the peer's Hessian spelling without changing shared codecs.
+                    self._route = attrs.evolve(self._route, messages=self._route.legacy or self._route.messages)
+                codec = self._route.messages.request
+                assert isinstance(codec, WrappedCodec)
+                return codec.decode_wrapper(wrapper)
             return self._route.messages.request.decode(message)
+        except SignatureMismatch as error:
+            raise RpcError(Status.UNIMPLEMENTED, str(error)) from None
         except ValueError as error:
-            raise RpcError(Status.INTERNAL, f"cannot decode the request: {error}") from None
+            raise RpcError(
+                Status.INVALID_ARGUMENT if self._route.media else Status.INTERNAL, f"cannot decode the request: {error}"
+            ) from None
 
     async def _receive_one(self) -> tuple[Any, ...]:
         """Return the only request of a call that takes exactly one, once the caller has ended its requests.
@@ -377,7 +444,9 @@ class _GrpcServerStream(_Call, Stream[Any, Any]):
         if not self._sending:
             raise RuntimeError("the responses have ended")
 
-        data = frame(self._route.messages.response.encode((message,)), self._response_compressor)
+        data = frame(
+            self._route.messages.response.encode((message,)), self._response_compressor, max_size=self._max_response
+        )
         try:
             if not self._headers_sent:
                 self._headers_sent = True

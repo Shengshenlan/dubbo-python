@@ -26,6 +26,7 @@ from dubbo.filter.activecount import ActiveCountFilter
 from dubbo.filter.actives import ActivesFilter
 from dubbo.filter.deprecated import DeprecatedFilter
 from dubbo.filter.executes import ExecutesFilter
+from dubbo.filter.otel import OtelClientTraceFilter, OtelServerTraceFilter
 from dubbo.filter.token import TokenFilter
 from dubbo.filter.tps import TpsFilter
 from dubbo.url import URL
@@ -38,19 +39,40 @@ pytestmark = pytest.mark.anyio
     [
         (
             "service",
-            {"accesslog": "true", "token": "s", "getUser.tps": "2", "executes": "0", "service.filter": "named"},
-            [AccessLogFilter, TokenFilter, TpsFilter, "named"],
+            {
+                "tracing": "true",
+                "accesslog": "true",
+                "token": "s",
+                "getUser.tps": "2",
+                "executes": "0",
+                "service.filter": "named",
+            },
+            [OtelServerTraceFilter, AccessLogFilter, TokenFilter, TpsFilter, "named"],
         ),
         (
             "attempt",
-            {"getUser.deprecated": "true", "actives": "2", "tps": "1", "reference.attempt-filter": "named"},
-            [DeprecatedFilter, ActivesFilter, "named"],
+            {
+                "tracing": "true",
+                "getUser.deprecated": "true",
+                "actives": "2",
+                "tps": "1",
+                "reference.attempt-filter": "named",
+            },
+            [OtelClientTraceFilter, DeprecatedFilter, ActivesFilter, "named"],
         ),
         ("attempt", {"loadbalance": "leastactive"}, [ActiveCountFilter]),
         ("attempt", {"getUser.loadbalance": "leastactive"}, [ActiveCountFilter]),
         ("attempt", {"actives": "2", "loadbalance": "leastactive"}, [ActivesFilter]),
-        ("service", {"accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"}, []),
-        ("attempt", {"accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"}, []),
+        (
+            "service",
+            {"tracing": "false", "accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"},
+            [],
+        ),
+        (
+            "attempt",
+            {"tracing": "false", "accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"},
+            [],
+        ),
         ("attempt", {"loadbalance": "roundrobin"}, []),
         ("attempt", {"deprecated": "maybe"}, []),
     ],
@@ -157,3 +179,65 @@ async def test_a_filter_can_answer_without_calling_the_next_invoker(ending, call
     result = await chain_filters(end, [Answer()]).invoke(call())
 
     assert (result, end.calls) == (Result(value="cached"), [])
+
+
+def test_named_filters_can_surround_the_defaults_and_remove_inherited_names(isolated_extensions, url):
+    class Named:
+        def __init__(self, url):
+            pass
+
+    class Second(Named):
+        pass
+
+    extensions.register(Filter, "outer", Named)
+    extensions.register(Filter, "inner", Second)
+    configured = url.update_parameters(
+        {"service.filter": "outer,missing,default,inner,-missing,outer", "accesslog": "true"}
+    )
+    assert [type(f) for f in create_service_filters(configured)] == [Named, AccessLogFilter, Second]
+
+
+@pytest.mark.parametrize("names", ["named,default", "named,-default"])
+async def test_named_filters_cannot_short_circuit_authentication_or_capacity(
+    names, isolated_extensions, url, ending, call
+):
+    class Answer:
+        def __init__(self, url):
+            pass
+
+        async def invoke(self, call_next, invocation):
+            return Result(value="local")
+
+    extensions.register(Filter, "named", Answer)
+    configured = url.update_parameters(
+        {"token": "required", "service.filter": names, "accesslog": "true", "threads": "1"}
+    )
+    filters = create_service_filters(configured)
+    assert isinstance(filters[0], TokenFilter)
+    assert any(isinstance(f, AccessLogFilter) for f in filters) == ("-default" not in names)
+    assert (await chain_filters(ending(Result()), filters).invoke(call())).error.status.name == "PERMISSION_DENIED"
+
+
+@pytest.mark.parametrize(
+    ("side", "parameters", "expected"),
+    [
+        ("service", {"accesslog": "true", "token": "s", "service.filter": "-accesslog"}, [TokenFilter]),
+        ("service", {"accesslog": "true", "token": "s", "service.filter": "-token"}, [AccessLogFilter, TokenFilter]),
+        ("service", {"accesslog": "true", "executes": "1", "service.filter": "-default"}, [ExecutesFilter]),
+        ("attempt", {"deprecated": "true", "actives": "1", "reference.attempt-filter": "-deprecated"}, [ActivesFilter]),
+        (
+            "attempt",
+            {"deprecated": "true", "actives": "1", "reference.attempt-filter": "-actives"},
+            [DeprecatedFilter, ActivesFilter],
+        ),
+    ],
+    ids=["-accesslog", "-token", "service -default", "-deprecated", "-actives"],
+)
+def test_a_minus_name_removes_a_filter_a_setting_adds_unless_it_authenticates_or_limits(
+    side, parameters, expected, url
+):
+    configured = url.update_parameters(parameters)
+
+    filters = create_service_filters(configured) if side == "service" else create_attempt_filters(configured)
+
+    assert [type(f) for f in filters] == expected

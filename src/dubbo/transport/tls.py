@@ -19,6 +19,7 @@
 
 import ssl
 from collections.abc import Sequence
+from typing import cast
 
 from dubbo.constants import (
     CA_CERT_FILE_KEY,
@@ -27,16 +28,28 @@ from dubbo.constants import (
     TLS_KEY_FILE_KEY,
     TLS_SERVER_NAME_KEY,
 )
-from dubbo.url import SSL_CONTEXT, URL
+from dubbo.url import SSL_CONTEXT, TLS_KEY_PASSWORD, URL, KeyPassword
 from dubbo.utils.converters import boolean, milliseconds
 
-__all__ = ["TLS_KEYS", "get_ssl_context", "server_hostname", "ssl_handshake_timeout"]
+__all__ = [
+    "TLS_KEYS",
+    "get_ssl_context",
+    "key_password",
+    "server_hostname",
+    "ssl_handshake_timeout",
+]
 
 _SSL_HANDSHAKE_TIMEOUT_KEY = "ssl-handshake-timeout"
 _DEFAULT_SSL_HANDSHAKE_TIMEOUT = 10.0  # Seconds.
 
 # The URL parameters that configure TLS.
 TLS_KEYS = (SSL_ENABLED_KEY, CA_CERT_FILE_KEY, TLS_CERT_FILE_KEY, TLS_KEY_FILE_KEY, TLS_SERVER_NAME_KEY)
+
+
+def key_password(url: URL) -> str:
+    """Return the local key password or an empty one to prevent interactive prompts."""
+    secret = cast(KeyPassword | None, url.attributes.get(TLS_KEY_PASSWORD))
+    return "" if secret is None else secret.value
 
 
 def get_ssl_context(url: URL, *, server: bool, alpn: Sequence[str] = ()) -> ssl.SSLContext | None:
@@ -56,8 +69,8 @@ def get_ssl_context(url: URL, *, server: bool, alpn: Sequence[str] = ()) -> ssl.
       trusts.
 
     ``tls-key-file`` holds the private key of ``tls-cert-file``; it may be
-    omitted when the certificate file holds the key too. An encrypted key
-    fails with `ssl.SSLError`.
+    omitted when the certificate file holds the key too. The password of an encrypted key
+    comes from the local TLS configuration.
 
     Raises:
         ValueError: ``ssl-enabled`` is not a boolean, a TLS parameter or
@@ -95,8 +108,7 @@ def get_ssl_context(url: URL, *, server: bool, alpn: Sequence[str] = ()) -> ssl.
     else:
         context = ssl.create_default_context(cafile=ca_file)
     if cert_file is not None:
-        # With an empty password, an encrypted key fails at once, with no prompt on the terminal.
-        context.load_cert_chain(cert_file, key_file, password="")
+        context.load_cert_chain(cert_file, key_file, password=key_password(url))
 
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.options |= ssl.OP_NO_COMPRESSION | ssl.OP_NO_RENEGOTIATION

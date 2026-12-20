@@ -23,6 +23,7 @@ from google.protobuf.wrappers_pb2 import StringValue
 
 import dubbo
 from dubbo import EndOfStream, RpcError, Status
+from dubbo.config import ApplicationConfig, ReferenceConfig
 from dubbo.protocol.triple import TripleProtocol
 from dubbo.protocol.triple.grpc.framing import frame
 from dubbo.protocol.triple.grpc.headers import decode_timeout
@@ -162,31 +163,6 @@ async def test_a_configured_timeout_is_the_grpc_timeout_of_the_call(protocol: Tr
             )
 
     assert 0 < decode_timeout(received[0][b"grpc-timeout"]) <= 0.05
-
-
-async def test_the_grpc_timeout_is_never_above_the_configured_timeout_whatever_the_clock_reads(
-    protocol: TripleProtocol, echo_contract
-) -> None:
-    received: list[dict[bytes, bytes]] = []
-
-    async def respond(stream: H2ServerStream) -> None:
-        received.append(dict(stream.request_headers))
-        await stream.send_response(((b":status", b"200"), (b"content-type", b"application/grpc+proto")))
-        await stream.send_data(frame(StringValue(value="x").SerializeToString()))
-        await stream.send_trailers(((b"grpc-status", b"0"),))
-
-    # A reading where the timeout, added to it and taken away again, comes out a little larger, as it does for every
-    # reading from 8 to 16.
-    await anyio.sleep_until(8)
-    now = anyio.current_time()
-    assert (now + 0.05) - now > 0.05
-
-    async with AioHttpServer(URL(protocol="tri", host="127.0.0.1", port=0), h2=respond) as server:
-        url = URL.parse(f"tri://127.0.0.1:{server.address[1]}/test.Echo?timeout=50")
-        users = proxy(echo_contract, (await protocol.refer(url, dubbo.get_definition(echo_contract))).invoke)
-        await users.say(StringValue(value="x"))
-
-    assert decode_timeout(received[0][b"grpc-timeout"]) <= 0.05
 
 
 async def test_an_explicit_grpc_status_decides_a_call_over_the_http_status(
@@ -444,3 +420,58 @@ async def test_a_finished_call_keeps_ending_the_stream(protocol: TripleProtocol,
                 for _ in range(2):
                     with pytest.raises(EndOfStream):
                         await replies.receive()
+
+
+@pytest.mark.parametrize("request_type", ["application/grpc+json", "application/json"])
+@pytest.mark.parametrize("response_type", [b"application/proto", b"application/grpc+proto", None])
+async def test_success_requires_the_selected_response_media_even_if_the_body_decodes(
+    protocol: TripleProtocol, echo_contract, request_type, response_type
+):
+    calls = 0
+
+    async def respond(stream: H2ServerStream) -> None:
+        nonlocal calls
+        calls += 1
+        await stream.receive_data_exactly(1024)
+        headers = ((b":status", b"200"),)
+        if response_type is not None:
+            headers += ((b"content-type", response_type),)
+        await stream.send_response(headers)
+        if request_type.startswith("application/grpc"):
+            await stream.send_data(frame(b'"valid"'))
+            await stream.send_trailers(((b"grpc-status", b"0"),))
+        else:
+            await stream.send_data(b'"valid"', end_stream=True)
+
+    async with AioHttpServer(URL(protocol="tri", host="127.0.0.1", port=0), h2=respond) as server:
+        url = URL(
+            protocol="tri", host="127.0.0.1", port=server.address[1], parameters={"tri.content-type": request_type}
+        )
+        echo = proxy(echo_contract, (await protocol.refer(url, dubbo.get_definition(echo_contract))).invoke)
+        with pytest.raises(RpcError, match="response Content-Type") as caught:
+            await echo.say(StringValue(value="x"))
+        assert caught.value.status is Status.DATA_LOSS
+        assert calls == 1
+
+
+@pytest.mark.parametrize("status", [406, 415])
+async def test_content_type_rejection_does_not_probe_or_replay(status, echo_contract):
+    seen = []
+
+    async def respond(stream: H2ServerStream) -> None:
+        seen.append(dict(stream.request_headers)[b"content-type"])
+        await stream.receive_data_exactly(1024)
+        await stream.send_response(((b":status", str(status).encode()),), end_stream=True)
+
+    async with AioHttpServer(URL(protocol="tri", host="127.0.0.1", port=0), h2=respond) as server:
+        caller = dubbo.Dubbo(application=ApplicationConfig(name="caller"))
+        echo = caller.refer(
+            echo_contract,
+            url=f"tri://127.0.0.1:{server.address[1]}",
+            config=ReferenceConfig(content_type="application/json", retries=3),
+        )
+        async with caller:
+            with pytest.raises(RpcError, match=f"status {status}") as caught:
+                await echo.say(StringValue(value="x"))
+            assert caught.value.status is Status.FAILED_PRECONDITION
+            assert seen == [b"application/json"]

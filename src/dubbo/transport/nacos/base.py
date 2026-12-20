@@ -22,7 +22,7 @@ from typing import Any, Self, TypeVar
 
 import attrs
 
-from dubbo.constants import ACCESS_KEY_KEY, BACKUP_KEY, CLIENT_KEY, NAMESPACE_KEY, SECRET_KEY_KEY
+from dubbo.constants import ACCESS_KEY_KEY, BACKUP_KEY, CLIENT_KEY, NAMESPACE_KEY, SECRET_KEY_KEY, TIMEOUT_KEY
 from dubbo.extension import Resource, extension_point, extensions
 from dubbo.url import URL
 from dubbo.utils import freeze_mapping
@@ -50,14 +50,16 @@ class NacosInstance:
         host: Address of the instance.
         port: Port of the instance.
         metadata: Text the instance carries, such as the parameters of a URL.
+        ephemeral: Whether a lost session removes the registration.
     """
 
     host: str
     port: int
+    ephemeral: bool = True
     metadata: Mapping[str, str] = attrs.field(factory=dict, converter=freeze_mapping, hash=False)
 
 
-@extension_point("apache_dubbo.transport.nacos.naming", default="sdk")
+@extension_point("apache_dubbo.transport.nacos.naming", default="asyncnacos")
 class NacosNamingClient(Resource, typing.Protocol):
     """Register and watch the instances of services in one Nacos namespace.
 
@@ -87,12 +89,11 @@ class NacosNamingClient(Resource, typing.Protocol):
 
         Entering registers the instance, replacing one at the same host and
         port, and exiting removes it, unless a later keeper at the address
-        has replaced it meanwhile. The instance is ephemeral: it stays
-        registered while the client is open, including after the connection
-        is lost and found again. Entering is all or nothing: one that fails
+        has replaced it meanwhile. A persistent instance survives a lost
+        session. An ephemeral instance is registered again after reconnect.
+        Entering is all or nothing: one that fails
         leaves registered what was before, as far as the server allows. An
-        exit that is cancelled leaves the instance to the connection, which
-        removes it as the client closes.
+        exit that is cancelled may leave a persistent instance registered.
         """
         ...
 
@@ -116,7 +117,7 @@ class NacosNamingClient(Resource, typing.Protocol):
         ...
 
 
-@extension_point("apache_dubbo.transport.nacos.config", default="sdk")
+@extension_point("apache_dubbo.transport.nacos.config", default="asyncnacos")
 class NacosConfigClient(Resource, typing.Protocol):
     """Read, write and watch the configurations in one Nacos namespace.
 
@@ -148,7 +149,9 @@ class NacosConfigClient(Resource, typing.Protocol):
         ``change`` receives ``None`` while the configuration does not exist.
         When another client writes it in between, ``change`` runs again on
         the new content. Content that ``change`` returns unchanged is not
-        written.
+        written. ``change`` returns unchanged the content it returned, since
+        it may run again on its own result after a write whose outcome is
+        unknown.
         """
         ...
 
@@ -175,11 +178,11 @@ class NacosConfigClient(Resource, typing.Protocol):
 async def get_nacos_naming_client(url: URL) -> NacosNamingClient:
     """Return the naming client of the Nacos namespace ``url`` names, the same for the same connection in its application.
 
-    The ``client`` parameter names the implementation, ``sdk`` if absent,
-    installed with ``apache-dubbo[nacos]``. The application of
-    ``url.scope`` connects it on first use and disconnects it when it stops.
-    URLs that differ only in ``timeout`` share it, with the ``timeout`` of
-    the first.
+    The ``client`` parameter names the implementation: ``asyncnacos`` if
+    absent, installed with ``apache-dubbo[nacos]``, or ``nacos-sdk``, the
+    official client, installed with ``apache-dubbo[nacos-sdk]``. The
+    application of ``url.scope`` connects it on first use and disconnects it
+    when it stops. Clients with different timeouts are kept separate.
 
     Raises:
         ValueError: The URL has no host, or ``timeout`` is not positive
@@ -194,11 +197,11 @@ async def get_nacos_naming_client(url: URL) -> NacosNamingClient:
 async def get_nacos_config_client(url: URL) -> NacosConfigClient:
     """Return the configuration client of the Nacos namespace ``url`` names, the same for the same connection in its application.
 
-    The ``client`` parameter names the implementation, ``sdk`` if absent,
-    installed with ``apache-dubbo[nacos]``. The application of
-    ``url.scope`` connects it on first use and disconnects it when it stops.
-    URLs that differ only in ``timeout`` share it, with the ``timeout`` of
-    the first.
+    The ``client`` parameter names the implementation: ``asyncnacos`` if
+    absent, installed with ``apache-dubbo[nacos]``, or ``nacos-sdk``, the
+    official client, installed with ``apache-dubbo[nacos-sdk]``. The
+    application of ``url.scope`` connects it on first use and disconnects it
+    when it stops. Clients with different timeouts are kept separate.
 
     Raises:
         ValueError: The URL has no host, or ``timeout`` is not positive
@@ -226,5 +229,6 @@ async def _share(point: type[C], url: URL) -> C:
         url.password,
         parameters.get(ACCESS_KEY_KEY),
         parameters.get(SECRET_KEY_KEY),
+        parameters.get(TIMEOUT_KEY),
     )
     return await url.scope.share(key, lambda: implementation(url))

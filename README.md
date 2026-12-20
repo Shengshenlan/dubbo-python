@@ -47,7 +47,7 @@ From the API down to the transport:
 | API | Contracts as `typing.Protocol`; unary, server streaming, client streaming and bidirectional streaming calls; generic calls; HTTP routes and parameters declared on the contract; contracts generated from `.proto` files by `protoc-gen-python-dubbo` |
 | Configuration | Code, YAML, JSON, properties files and environment variables, layered; configuration centers on ZooKeeper and Nacos |
 | Service discovery | ZooKeeper and Nacos registries; application-level and interface-level discovery; local and remote metadata |
-| Traffic management | Load balancing: random, round robin, least active, consistent hash. Cluster fault tolerance: failover, failfast, failsafe, failback, forking, broadcast, available, zone-aware. Routing: condition and tag rules, dynamic configuration rules. Filters |
+| Traffic management | Load balancing: random, round robin, least active, consistent hash. Cluster fault tolerance: failover, failfast, failsafe, failback, forking, broadcast, available, zone-aware and mergeable. Routing: condition and tag rules, dynamic configuration rules. Filters |
 | Protocols | Triple over HTTP/2 and HTTP/3, compatible with gRPC, with health checks and reflection; Dubbo. TLS and mutual TLS; gzip, deflate and bzip2 compression |
 | Plain HTTP | Unary methods as JSON over HTTP/1.1, HTTP/2 and HTTP/3, off by default: routes with path, query, header, cookie, body and form parameters; an OpenAPI document; CORS |
 | Serialization | Protobuf, Hessian 2, JSON and MessagePack; pydantic models in contracts |
@@ -71,11 +71,18 @@ optional parts, such as `pip install "apache-dubbo[zookeeper]"`:
 | Extra | Adds |
 |---|---|
 | `zookeeper` | ZooKeeper registry, configuration center and metadata report |
-| `nacos` | Nacos registry, configuration center and metadata report |
+| `nacos` | Nacos registry, configuration center and metadata report, on [asyncnacos](https://pypi.org/project/asyncnacos/) |
+| `nacos-sdk` | The official Nacos client, [nacos-sdk-python](https://pypi.org/project/nacos-sdk-python/), which `client=nacos-sdk` on a Nacos address selects |
 | `properties` | `.properties` configuration files |
 | `uvloop` | [uvloop](https://github.com/MagicStack/uvloop), which an application runs on with `uvloop.run(main())`; not on Windows |
 | `protoc` | `grpcio-tools`, to generate contracts from `.proto` files |
 | `http3` | [ngquic](https://pypi.org/project/ngquic/), to serve and call Triple over HTTP/3 |
+| `otel` | [OpenTelemetry API](https://opentelemetry.io/), for distributed tracing filters |
+
+If you previously selected the official Nacos client with `client=sdk`,
+install `apache-dubbo[nacos-sdk]` and use `client=nacos-sdk` on each Nacos
+address. To use the new default, install `apache-dubbo[nacos]` and omit
+the `client` parameter.
 
 ## Quick start
 
