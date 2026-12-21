@@ -953,3 +953,44 @@ def test_the_tracing_sample_links_client_and_server_spans():
     assert server_span["kind"] == "SpanKind.SERVER"
     assert server_span["context"]["trace_id"] == client_span["context"]["trace_id"]
     assert server_span["parent_id"] == client_span["context"]["span_id"]
+
+
+def test_the_metrics_sample_prints_provider_and_consumer_metrics():
+    directory = SAMPLES / "basics/21_metrics"
+
+    with _serving(directory, 50051, "server.py") as (_, server_output):
+        client_output = _run(directory, "client.py")
+
+    reply, _, client_json = client_output.partition("{")
+    assert reply.strip() == "Hello, Dubbo!"
+    client_payload = json.loads("{" + client_json[: client_json.rindex("}") + 1])
+    client_names = {
+        metric["name"]
+        for rm in client_payload["resource_metrics"]
+        for sm in rm["scope_metrics"]
+        for metric in sm["metrics"]
+    }
+    assert {
+        "dubbo_consumer_requests_total",
+        "dubbo_consumer_requests_succeed_total",
+        "dubbo_consumer_requests_processing_total",
+        "dubbo_consumer_rt_milliseconds_histogram",
+        "dubbo_consumer_rt_milliseconds_last",
+    } <= client_names
+
+    if sys.platform != "win32":
+        server_text = "\n".join(server_output)
+        server_payload = json.loads(server_text[server_text.index("{") : server_text.rindex("}") + 1])
+        server_names = {
+            metric["name"]
+            for rm in server_payload["resource_metrics"]
+            for sm in rm["scope_metrics"]
+            for metric in sm["metrics"]
+        }
+        assert {
+            "dubbo_provider_requests_total",
+            "dubbo_provider_requests_succeed_total",
+            "dubbo_provider_requests_processing_total",
+            "dubbo_provider_rt_milliseconds_histogram",
+            "dubbo_provider_rt_milliseconds_last",
+        } <= server_names

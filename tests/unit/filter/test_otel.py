@@ -15,25 +15,33 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import TracebackType
+from typing import Any
 
 import anyio
 import pytest
 from multidict import MultiDict
-from opentelemetry import baggage, propagate, trace
+from opentelemetry import baggage, metrics, propagate, trace
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.propagators.composite import CompositePropagator
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from dubbo import EndOfStream, Invocation, Method, Result, RpcError, Status
+from dubbo import EndOfStream, Invocation, Method, RemoteError, Result, RpcError, Status
 from dubbo.extension import extensions
 from dubbo.filter import Filter
-from dubbo.filter.otel import OtelClientTraceFilter, OtelServerTraceFilter
+from dubbo.filter.otel import (
+    OtelClientMetricsFilter,
+    OtelClientTraceFilter,
+    OtelServerMetricsFilter,
+    OtelServerTraceFilter,
+)
 from dubbo.rpc.definition import Parameter, RpcType
 from dubbo.rpc.stream import BidiStream, ClientStream, ServerStream
 
@@ -131,8 +139,32 @@ class _FakeBidiStream(_FakeStreamBase, BidiStream[str, str]):
     pass
 
 
+@pytest.fixture
+def metric_reader(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryMetricReader]:
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+    yield reader
+    provider.shutdown()
+
+
+def _metrics_snapshot(reader: InMemoryMetricReader) -> dict[str, tuple[str, list[tuple[dict[str, Any], Any]]]]:
+    data = reader.get_metrics_data()
+    if data is None:
+        return {}
+    result: dict[str, tuple[str, list[tuple[dict[str, Any], Any]]]] = {}
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                points = [(dict(point.attributes or {}), point) for point in metric.data.data_points]
+                result[metric.name] = (metric.unit, points)
+    return result
+
+
 def test_otel_filters_are_registered_as_filter_entry_points() -> None:
+    assert extensions.get(Filter, "otel-client-metrics") is OtelClientMetricsFilter
     assert extensions.get(Filter, "otel-client-trace") is OtelClientTraceFilter
+    assert extensions.get(Filter, "otel-server-metrics") is OtelServerMetricsFilter
     assert extensions.get(Filter, "otel-server-trace") is OtelServerTraceFilter
 
 
@@ -430,3 +462,268 @@ async def test_client_stream_records_cancellation_on_exit(url, ending, exporter)
     [span] = exporter.get_finished_spans()
     assert span.status.status_code is StatusCode.ERROR
     assert span.status.description == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("filter_cls", "side"),
+    [(OtelServerMetricsFilter, "provider"), (OtelClientMetricsFilter, "consumer")],
+    ids=["provider", "consumer"],
+)
+async def test_metrics_filter_records_success_labels_and_exact_duration(
+    filter_cls, side, url, call, metric_reader
+) -> None:
+    configured = url.update_parameters({"application": "demo-app", "group": "g", "version": "1.0"})
+    filter_ = filter_cls(configured)
+
+    async def slow_next(invocation: Invocation) -> Result:
+        await anyio.sleep(0.25)
+        return Result(value="ok")
+
+    result = await filter_.invoke(slow_next, call())
+
+    assert result == Result(value="ok")
+    expected_labels = {
+        "application_name": "demo-app",
+        "interface": "com.example.UserService",
+        "method": "getUser",
+        "group": "g",
+        "version": "1.0",
+    }
+    snap = _metrics_snapshot(metric_reader)
+    assert snap[f"dubbo_{side}_requests_total"][1][0][0] == expected_labels
+    assert snap[f"dubbo_{side}_requests_total"][1][0][1].value == 1
+    assert snap[f"dubbo_{side}_requests_succeed_total"][1][0][1].value == 1
+    assert snap[f"dubbo_{side}_requests_processing_total"][1][0][1].value == 0
+    assert f"dubbo_{side}_requests_failed_total" not in snap
+
+    hist_unit, [(_, hist_dp)] = snap[f"dubbo_{side}_rt_milliseconds_histogram"]
+    assert hist_unit == "s"
+    assert hist_dp.count == 1
+    assert hist_dp.sum == pytest.approx(0.25)
+    assert tuple(hist_dp.explicit_bounds) == (
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.075,
+        0.1,
+        0.25,
+        0.5,
+        0.75,
+        1.0,
+        2.5,
+        5.0,
+        7.5,
+        10.0,
+    )
+
+    last_unit, [(_, last_dp)] = snap[f"dubbo_{side}_rt_milliseconds_last"]
+    assert last_unit == ""
+    assert last_dp.value == pytest.approx(250.0)
+
+
+@pytest.mark.parametrize(
+    ("filter_cls", "side"),
+    [(OtelServerMetricsFilter, "provider"), (OtelClientMetricsFilter, "consumer")],
+    ids=["provider", "consumer"],
+)
+async def test_metrics_filter_defaults_missing_optional_labels_to_empty_strings(
+    filter_cls, side, url, ending, call, metric_reader
+) -> None:
+    bare = url.replace(parameters={})
+    filter_ = filter_cls(bare)
+
+    await filter_.invoke(ending(Result(value="ok")).invoke, call())
+
+    snap = _metrics_snapshot(metric_reader)
+    labels = snap[f"dubbo_{side}_requests_total"][1][0][0]
+    assert labels == {
+        "application_name": "",
+        "interface": "com.example.UserService",
+        "method": "getUser",
+        "group": "",
+        "version": "",
+    }
+
+
+@pytest.mark.parametrize(
+    ("filter_cls", "side"),
+    [(OtelServerMetricsFilter, "provider"), (OtelClientMetricsFilter, "consumer")],
+    ids=["provider", "consumer"],
+)
+async def test_metrics_filter_tracks_in_flight_processing_count(filter_cls, side, url, call, metric_reader) -> None:
+    filter_ = filter_cls(url)
+    started = anyio.Event()
+    release = anyio.Event()
+
+    async def blocked(invocation: Invocation) -> Result:
+        started.set()
+        await release.wait()
+        return Result(value="ok")
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(filter_.invoke, blocked, call())
+        await started.wait()
+
+        in_flight = _metrics_snapshot(metric_reader)
+        assert in_flight[f"dubbo_{side}_requests_total"][1][0][1].value == 1
+        assert in_flight[f"dubbo_{side}_requests_processing_total"][1][0][1].value == 1
+        assert f"dubbo_{side}_requests_succeed_total" not in in_flight
+
+        release.set()
+
+    finished = _metrics_snapshot(metric_reader)
+    assert finished[f"dubbo_{side}_requests_processing_total"][1][0][1].value == 0
+    assert finished[f"dubbo_{side}_requests_succeed_total"][1][0][1].value == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_suffix"),
+    [
+        (RpcError(Status.DEADLINE_EXCEEDED, "timed out"), "requests_timeout_total"),
+        (RpcError(Status.RESOURCE_EXHAUSTED, "queue full"), "requests_limit_total"),
+        (RpcError(Status.UNAVAILABLE, "overloaded"), "requests_failed_service_unavailable_total"),
+        (RemoteError("com.example.BizException", "bad state"), "requests_business_failed_total"),
+        (ValueError("bad input"), "requests_business_failed_total"),
+        (RpcError(Status.PERMISSION_DENIED, "no token"), "requests_unknown_failed_total"),
+    ],
+    ids=["timeout", "limit", "unavailable", "remote-error", "plain-exception", "other-rpc-status"],
+)
+@pytest.mark.parametrize("via_raise", [False, True], ids=["result-error", "raised"])
+async def test_metrics_filter_classifies_failures(
+    error, expected_suffix, via_raise, url, ending, call, metric_reader
+) -> None:
+    filter_ = OtelServerMetricsFilter(url)
+
+    async def failing(invocation: Invocation) -> Result:
+        raise error
+
+    if via_raise:
+        with pytest.raises(type(error)):
+            await filter_.invoke(failing, call())
+    else:
+        result = await filter_.invoke(ending(Result(error=error)).invoke, call())
+        assert result.error is error
+
+    snap = _metrics_snapshot(metric_reader)
+    assert snap["dubbo_provider_requests_total"][1][0][1].value == 1
+    assert snap["dubbo_provider_requests_failed_total"][1][0][1].value == 1
+    assert snap[f"dubbo_provider_{expected_suffix}"][1][0][1].value == 1
+    assert snap["dubbo_provider_requests_processing_total"][1][0][1].value == 0
+    assert "dubbo_provider_requests_succeed_total" not in snap
+
+
+@pytest.mark.parametrize(
+    ("filter_cls", "side"),
+    [(OtelServerMetricsFilter, "provider"), (OtelClientMetricsFilter, "consumer")],
+    ids=["provider", "consumer"],
+)
+async def test_metrics_filter_records_cancellation_as_unknown_failure(
+    filter_cls, side, url, call, metric_reader
+) -> None:
+    filter_ = filter_cls(url)
+
+    async def hang(invocation: Invocation) -> Result:
+        await anyio.sleep_forever()
+        return Result()
+
+    with anyio.CancelScope() as scope:
+
+        async def run() -> None:
+            await filter_.invoke(hang, call())
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(run)
+            await anyio.sleep(0.05)
+            scope.cancel()
+
+    snap = _metrics_snapshot(metric_reader)
+    assert snap[f"dubbo_{side}_requests_total"][1][0][1].value == 1
+    assert snap[f"dubbo_{side}_requests_failed_total"][1][0][1].value == 1
+    assert snap[f"dubbo_{side}_requests_unknown_failed_total"][1][0][1].value == 1
+    assert snap[f"dubbo_{side}_requests_processing_total"][1][0][1].value == 0
+
+
+@pytest.mark.parametrize(
+    ("rpc_type", "stream_factory"),
+    [
+        (RpcType.SERVER_STREAM, lambda: _FakeServerStream(["a", "b"])),
+        (RpcType.CLIENT_STREAM, lambda: _FakeClientStream(response="done")),
+        (RpcType.BIDI_STREAM, lambda: _FakeBidiStream(["reply"])),
+    ],
+    ids=["server-stream", "client-stream", "bidi-stream"],
+)
+async def test_client_metrics_filter_keeps_stream_in_flight_until_exit(
+    rpc_type, stream_factory, url, ending, metric_reader
+) -> None:
+    filter_ = OtelClientMetricsFilter(url)
+    invocation = _stream_invocation(rpc_type, "stream")
+
+    result = await filter_.invoke(ending(Result(value=stream_factory())).invoke, invocation)
+
+    during_open = _metrics_snapshot(metric_reader)
+    assert during_open["dubbo_consumer_requests_total"][1][0][1].value == 1
+    assert during_open["dubbo_consumer_requests_processing_total"][1][0][1].value == 1
+    assert "dubbo_consumer_requests_succeed_total" not in during_open
+    assert "dubbo_consumer_rt_milliseconds_histogram" not in during_open
+
+    async with result.value as stream:
+        await anyio.sleep(0.15)
+        if isinstance(stream, (ClientStream, BidiStream)):
+            await stream.send("hello")
+            await stream.end()
+        assert await stream.receive() in {"a", "done", "reply"}
+
+    after_exit = _metrics_snapshot(metric_reader)
+    assert after_exit["dubbo_consumer_requests_processing_total"][1][0][1].value == 0
+    assert after_exit["dubbo_consumer_requests_succeed_total"][1][0][1].value == 1
+    assert after_exit["dubbo_consumer_rt_milliseconds_histogram"][1][0][1].sum == pytest.approx(0.15)
+    assert after_exit["dubbo_consumer_rt_milliseconds_last"][1][0][1].value == pytest.approx(150.0)
+
+
+async def test_client_metrics_filter_records_stream_receive_failure_on_exit(url, ending, metric_reader) -> None:
+    filter_ = OtelClientMetricsFilter(url)
+    fake = _FakeServerStream(fail_receive=RpcError(Status.DEADLINE_EXCEEDED, "stream timeout"))
+
+    result = await filter_.invoke(ending(Result(value=fake)).invoke, _stream_invocation(RpcType.SERVER_STREAM, "watch"))
+    async with result.value as stream:
+        with pytest.raises(RpcError, match="stream timeout"):
+            await stream.receive()
+
+    snap = _metrics_snapshot(metric_reader)
+    assert snap["dubbo_consumer_requests_processing_total"][1][0][1].value == 0
+    assert snap["dubbo_consumer_requests_failed_total"][1][0][1].value == 1
+    assert snap["dubbo_consumer_requests_timeout_total"][1][0][1].value == 1
+    assert "dubbo_consumer_requests_succeed_total" not in snap
+
+
+async def test_client_metrics_filter_settles_stream_if_enter_raises(url, ending, metric_reader) -> None:
+    filter_ = OtelClientMetricsFilter(url)
+    fake = _FakeServerStream(fail_enter=RpcError(Status.UNAVAILABLE, "closed"))
+
+    result = await filter_.invoke(ending(Result(value=fake)).invoke, _stream_invocation(RpcType.SERVER_STREAM, "watch"))
+    with pytest.raises(RpcError, match="closed"):
+        async with result.value:
+            pass
+
+    snap = _metrics_snapshot(metric_reader)
+    assert snap["dubbo_consumer_requests_processing_total"][1][0][1].value == 0
+    assert snap["dubbo_consumer_requests_failed_total"][1][0][1].value == 1
+    assert snap["dubbo_consumer_requests_failed_service_unavailable_total"][1][0][1].value == 1
+
+
+async def test_client_metrics_filter_settles_immediately_when_stream_call_returns_error(
+    url, ending, metric_reader
+) -> None:
+    filter_ = OtelClientMetricsFilter(url)
+    error = RpcError(Status.UNAVAILABLE, "no provider")
+
+    result = await filter_.invoke(
+        ending(Result(error=error)).invoke, _stream_invocation(RpcType.SERVER_STREAM, "watch")
+    )
+
+    assert result.error is error
+    snap = _metrics_snapshot(metric_reader)
+    assert snap["dubbo_consumer_requests_processing_total"][1][0][1].value == 0
+    assert snap["dubbo_consumer_requests_failed_total"][1][0][1].value == 1
+    assert snap["dubbo_consumer_requests_failed_service_unavailable_total"][1][0][1].value == 1

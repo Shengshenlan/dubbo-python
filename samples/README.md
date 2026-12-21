@@ -49,6 +49,7 @@ Using the framework on its own, in order:
 | [18_rest](basics/18_rest) | Plain HTTP with JSON beside Triple: routes from Python or a `.proto` file, CORS and OpenAPI |
 | [19_http3](basics/19_http3) | Triple over HTTP/3: how calls find it, and fall back to HTTP/2 when it is idle or blocked |
 | [20_tracing](basics/20_tracing) | Distributed tracing with OpenTelemetry across providers and consumers |
+| [21_metrics](basics/21_metrics) | Dubbo RPC metrics exported through the OpenTelemetry Metrics API |
 
 ## Working with other languages
 

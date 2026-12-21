@@ -26,7 +26,12 @@ from dubbo.filter.activecount import ActiveCountFilter
 from dubbo.filter.actives import ActivesFilter
 from dubbo.filter.deprecated import DeprecatedFilter
 from dubbo.filter.executes import ExecutesFilter
-from dubbo.filter.otel import OtelClientTraceFilter, OtelServerTraceFilter
+from dubbo.filter.otel import (
+    OtelClientMetricsFilter,
+    OtelClientTraceFilter,
+    OtelServerMetricsFilter,
+    OtelServerTraceFilter,
+)
 from dubbo.filter.token import TokenFilter
 from dubbo.filter.tps import TpsFilter
 from dubbo.url import URL
@@ -41,36 +46,52 @@ pytestmark = pytest.mark.anyio
             "service",
             {
                 "tracing": "true",
+                "metrics": "true",
                 "accesslog": "true",
                 "token": "s",
                 "getUser.tps": "2",
                 "executes": "0",
                 "service.filter": "named",
             },
-            [OtelServerTraceFilter, AccessLogFilter, TokenFilter, TpsFilter, "named"],
+            [OtelServerTraceFilter, OtelServerMetricsFilter, AccessLogFilter, TokenFilter, TpsFilter, "named"],
         ),
         (
             "attempt",
             {
                 "tracing": "true",
+                "metrics": "true",
                 "getUser.deprecated": "true",
                 "actives": "2",
                 "tps": "1",
                 "reference.attempt-filter": "named",
             },
-            [OtelClientTraceFilter, DeprecatedFilter, ActivesFilter, "named"],
+            [OtelClientTraceFilter, OtelClientMetricsFilter, DeprecatedFilter, ActivesFilter, "named"],
         ),
         ("attempt", {"loadbalance": "leastactive"}, [ActiveCountFilter]),
         ("attempt", {"getUser.loadbalance": "leastactive"}, [ActiveCountFilter]),
         ("attempt", {"actives": "2", "loadbalance": "leastactive"}, [ActivesFilter]),
         (
             "service",
-            {"tracing": "false", "accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"},
+            {
+                "tracing": "false",
+                "metrics": "false",
+                "accesslog": "false",
+                "executes": "0",
+                "deprecated": "false",
+                "actives": "0",
+            },
             [],
         ),
         (
             "attempt",
-            {"tracing": "false", "accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"},
+            {
+                "tracing": "false",
+                "metrics": "false",
+                "accesslog": "false",
+                "executes": "0",
+                "deprecated": "false",
+                "actives": "0",
+            },
             [],
         ),
         ("attempt", {"loadbalance": "roundrobin"}, []),
@@ -222,16 +243,18 @@ async def test_named_filters_cannot_short_circuit_authentication_or_capacity(
     ("side", "parameters", "expected"),
     [
         ("service", {"accesslog": "true", "token": "s", "service.filter": "-accesslog"}, [TokenFilter]),
+        ("service", {"metrics": "true", "token": "s", "service.filter": "-metrics"}, [TokenFilter]),
         ("service", {"accesslog": "true", "token": "s", "service.filter": "-token"}, [AccessLogFilter, TokenFilter]),
         ("service", {"accesslog": "true", "executes": "1", "service.filter": "-default"}, [ExecutesFilter]),
         ("attempt", {"deprecated": "true", "actives": "1", "reference.attempt-filter": "-deprecated"}, [ActivesFilter]),
+        ("attempt", {"metrics": "true", "actives": "1", "reference.attempt-filter": "-metrics"}, [ActivesFilter]),
         (
             "attempt",
             {"deprecated": "true", "actives": "1", "reference.attempt-filter": "-actives"},
             [DeprecatedFilter, ActivesFilter],
         ),
     ],
-    ids=["-accesslog", "-token", "service -default", "-deprecated", "-actives"],
+    ids=["-accesslog", "-metrics-service", "-token", "service -default", "-deprecated", "-metrics-attempt", "-actives"],
 )
 def test_a_minus_name_removes_a_filter_a_setting_adds_unless_it_authenticates_or_limits(
     side, parameters, expected, url

@@ -32,6 +32,7 @@ from dubbo.constants import (
     EXECUTES_KEY,
     LEAST_ACTIVE_LOADBALANCE,
     LOADBALANCE_KEY,
+    METRICS_KEY,
     SERVICE_FILTER_KEY,
     THREADS_KEY,
     TOKEN_KEY,
@@ -86,6 +87,7 @@ def _load_filter(name: str) -> Callable[[URL], Filter]:
 # The first outermost.
 _SERVICE = (
     _Added("tracing", TRACING_KEY, boolean, _load_filter("otel-server-trace"), forced=False),
+    _Added("metrics", METRICS_KEY, boolean, _load_filter("otel-server-metrics"), forced=False),
     _Added("accesslog", ACCESSLOG_KEY, boolean, AccessLogFilter, forced=False),
     _Added("auth", AUTH_KEY, boolean, AuthenticationFilter),
     _Added("token", TOKEN_KEY, str, TokenFilter),
@@ -95,6 +97,7 @@ _SERVICE = (
 )
 _ATTEMPT = (
     _Added("tracing", TRACING_KEY, boolean, _load_filter("otel-client-trace"), forced=False),
+    _Added("metrics", METRICS_KEY, boolean, _load_filter("otel-client-metrics"), forced=False),
     _Added("auth", AUTH_KEY, boolean, SigningFilter),
     _Added("deprecated", DEPRECATED_KEY, is_true, DeprecatedFilter, forced=False),
     _Added("actives", ACTIVES_KEY, int, ActivesFilter),
@@ -105,10 +108,11 @@ _ATTEMPT = (
 def create_service_filters(url: URL) -> list[Filter]:
     """Return the filters each call to the service ``url`` runs through, the first outermost.
 
-    First come those its settings add: ``tracing`` traces each call with
-    OpenTelemetry, ``accesslog`` logs each call, ``auth`` and ``token`` refuse
-    those without credentials, and ``tps``, ``threads`` and ``executes`` limit
-    them; then those ``service.filter`` names, as `_create` orders them.
+    First come those its settings add: ``tracing`` traces each call and
+    ``metrics`` records RPC metrics with OpenTelemetry, ``accesslog`` logs each
+    call, ``auth`` and ``token`` refuse those without credentials, and ``tps``,
+    ``threads`` and ``executes`` limit them; then those ``service.filter``
+    names, as `_create` orders them.
     """
     return _create(_SERVICE, url, SERVICE_FILTER_KEY)
 
@@ -116,12 +120,12 @@ def create_service_filters(url: URL) -> list[Filter]:
 def create_attempt_filters(url: URL) -> list[Filter]:
     """Return the filters each attempt of a call on the provider ``url`` runs through, the first outermost.
 
-    First come those its settings add: ``tracing`` traces each attempt with
-    OpenTelemetry, ``auth`` signs the attempt, ``deprecated`` warns of the
-    methods the provider deprecates, ``actives`` limits the calls made to it at
-    once, and the ``leastactive`` load balance counts those under way, which
-    ``actives`` counts too; then those ``reference.attempt-filter`` names, as
-    `_create` orders them.
+    First come those its settings add: ``tracing`` traces each attempt and
+    ``metrics`` records RPC metrics with OpenTelemetry, ``auth`` signs the
+    attempt, ``deprecated`` warns of the methods the provider deprecates,
+    ``actives`` limits the calls made to it at once, and the ``leastactive``
+    load balance counts those under way, which ``actives`` counts too; then
+    those ``reference.attempt-filter`` names, as `_create` orders them.
     """
     return _create(_ATTEMPT, url, ATTEMPT_FILTER_KEY)
 

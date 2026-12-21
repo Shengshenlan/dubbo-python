@@ -171,6 +171,7 @@ __all__ = [
     "METADATA_SERVICE_VERSION_KEY",
     "METADATA_STORAGE_TYPE_KEY",
     "METHODS_KEY",
+    "METRICS_KEY",
     "NAMESPACE_KEY",
     "OPENAPIS_KEY",
     "OPENAPI_CACHE_KEY",
@@ -321,6 +322,7 @@ HASH_ARGUMENTS_KEY = "hash.arguments"  # Indexes of the arguments a call hashes,
 HASH_NODES_KEY = "hash.nodes"  # Points of each provider on the ring of consistent hashing.
 LAZY_KEY = "lazy"
 LOADBALANCE_KEY = "loadbalance"
+METRICS_KEY = "metrics"  # "true" records metrics for served calls and outgoing attempts with OpenTelemetry.
 NAMESPACE_KEY = "namespace"  # Isolates the data of a registry or configuration center.
 ORGANIZATION_KEY = "organization"  # Organization that owns the application.
 OWNER_KEY = "owner"  # People responsible for the application, separated by commas.

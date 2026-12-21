@@ -65,6 +65,7 @@ from dubbo.constants import (
     MAX_CONCURRENT_CALLS_KEY,
     MERGER_KEY,
     MESH_ENABLE_KEY,
+    METRICS_KEY,
     NAMESPACE_KEY,
     ORGANIZATION_KEY,
     OWNER_KEY,
@@ -322,6 +323,9 @@ class ApplicationConfig:
         tracing: Whether to trace served calls and outgoing attempts with
             OpenTelemetry; ``None`` means ``False``. Needs
             ``apache-dubbo[otel]``.
+        metrics: Whether to record Dubbo RPC metrics for served calls and
+            outgoing attempts with OpenTelemetry; ``None`` means ``False``.
+            Needs ``apache-dubbo[otel]``.
     """
 
     name: str | None = attrs.field(default=None, validator=non_empty, metadata=url_parameter(APPLICATION_KEY))
@@ -351,6 +355,7 @@ class ApplicationConfig:
         metadata=env_variable("DUBBO_PORT_TO_REGISTRY"),
     )
     tracing: bool | None = attrs.field(default=None, metadata=url_parameter(TRACING_KEY))
+    metrics: bool | None = attrs.field(default=None, metadata=url_parameter(METRICS_KEY))
 
     def __attrs_post_init__(self) -> None:
         check_url_keys(self, self.parameters)
